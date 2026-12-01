@@ -1,0 +1,6 @@
+import { render } from "preact";
+import { CustomerThread } from "./CustomerThread.jsx";
+
+export default async () => {
+  render(<CustomerThread customerId={shopify.customer.id} />, document.body);
+};
