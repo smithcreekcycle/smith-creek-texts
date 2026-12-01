@@ -47,6 +47,14 @@ ${body}
 </html>`;
 }
 
+// Payment pages are shown inside the app frame (left-hand menu); these
+// return just the title and the page content for routes/staff.js to frame.
+function framed({ title, body, wide = false }) {
+  return { title, body: `<div class="page${wide ? " page-wide" : ""}">\n${body}\n</div>` };
+}
+
+const PAY_TABS = `<p class="pay-tabs"><a href="/payments">Deposits &amp; payment history</a> &middot; <a href="/payments/send">Send a payment link</a></p>`;
+
 // ---- Login -----------------------------------------------------------------
 
 // `error` is always one of these fixed codes, never raw error text, so an
@@ -113,99 +121,47 @@ function loginConfirmPage({ token }) {
 
 // ---- Staff pages -------------------------------------------------------------
 
-function homePage({ csrfToken }) {
-  return page({
-    title: "Home",
-    maxWidth: 640,
-    body: `<h1 style="color:${ORANGE};">Smith Creek Texts</h1>
-<p><a href="/inbox/needs-reply">Needs reply</a> &middot; <a href="/payments/send">Send a payment link</a> &middot; <a href="/payments">Deposits &amp; payments</a></p>
-<p style="color:#666;">Status: <a href="/health">/health</a></p>
-<form method="POST" action="/logout">
-${csrfField(csrfToken)}
-<button type="submit">Log out</button>
-</form>`,
-  });
-}
-
-function needsReplyPage({ items, csrfToken }) {
-  const rows = items
-    .map(function (i) {
-      let preview;
-      if (i.channel === "voicemail") {
-        // Only ever link to an https URL; anything else is shown as text.
-        const url = String(i.lastMessage || "");
-        preview = /^https:\/\//i.test(url)
-          ? `<a href="${escapeHtml(url)}" rel="noopener noreferrer">listen</a>`
-          : "(no recording)";
-      } else {
-        preview = escapeHtml(i.lastMessage || "");
-      }
-      return `<tr>
-<td>${escapeHtml(i.channel)}</td>
-<td>${escapeHtml(i.number)}</td>
-<td>${escapeHtml(formatDateTime(i.receivedAt))}</td>
-<td>${preview}</td>
-<td>
-  <form method="POST" action="/inbox/needs-reply/resolve">
-    <input type="hidden" name="number" value="${escapeHtml(i.number)}">
-    ${csrfField(csrfToken)}
-    <button type="submit">Mark handled</button>
-  </form>
-</td>
-<td><a href="/payments/send?phone=${encodeURIComponent(i.number)}">Send payment link</a></td>
-</tr>`;
-    })
-    .join("");
-  return page({
-    title: "Needs reply",
-    maxWidth: 900,
-    body: `<h1 style="color:${ORANGE};">Needs a reply (${items.length})</h1>
-<p><a href="/">Home</a> &middot; <a href="/payments">Payment history</a></p>
-<table border="1" cellpadding="8" style="border-collapse: collapse; width: 100%;">
-<tr><th>Channel</th><th>From</th><th>Received</th><th>Message</th><th></th><th></th></tr>
-${rows}
-</table>`,
-  });
-}
-
 function sendPaymentPage({ phone, csrfToken }) {
-  return page({
+  return framed({
     title: "Send payment link",
-    body: `<h1 style="color:${ORANGE};">Send a payment link</h1>
-<p><a href="/inbox/needs-reply">Needs reply</a> &middot; <a href="/payments">Payment history</a></p>
-<form method="POST" action="/payments/send">
+    body: `<h1>Send a payment link</h1>
+${PAY_TABS}
+<section class="card">
+<form method="POST" action="/payments/send" class="stack">
 ${csrfField(csrfToken)}
-<label>Phone number<br>
-<input type="tel" name="phone" value="${escapeHtml(phone)}" placeholder="250-555-1234" required style="width:100%; box-sizing:border-box; padding:8px;">
-</label><br><br>
-<label>Amount (CAD)<br>
-<input type="number" name="amount" step="0.01" min="0.50" max="10000" placeholder="50.00" required style="width:100%; box-sizing:border-box; padding:8px;">
-</label><br><br>
-<label>Note (the customer sees this, e.g. bike model)<br>
-<input type="text" name="note" maxlength="200" placeholder="Trek Fuel EX deposit" style="width:100%; box-sizing:border-box; padding:8px;">
-</label><br><br>
-<button type="submit" style="padding:10px 20px; background:${ORANGE}; color:white; border:none; border-radius:4px;">Create &amp; text link</button>
-</form>`,
+<label class="field">Phone number
+<input type="tel" name="phone" value="${escapeHtml(phone)}" placeholder="250-555-1234" required>
+</label>
+<label class="field">Amount (CAD)
+<input type="number" name="amount" step="0.01" min="0.50" max="10000" placeholder="50.00" required>
+</label>
+<label class="field">Note (the customer sees this, e.g. bike model)
+<input type="text" name="note" maxlength="200" placeholder="Trek Fuel EX deposit">
+</label>
+<div><button type="submit" class="btn btn-orange">Create &amp; text link</button></div>
+</form>
+</section>
+<p class="muted">You can also send a pay link from any conversation in the Inbox.</p>`,
   });
 }
 
-const PAYMENT_NAV = `<p><a href="/payments/send">Send another</a> &middot; <a href="/payments">Payment history</a></p>`;
+const PAYMENT_NAV = `<p><a class="btn" href="/payments/send">Send another</a> <a class="btn" href="/payments">Payment history</a></p>`;
 
 function paymentSentPage({ phone, amountCents }) {
-  return page({
+  return framed({
     title: "Link sent",
-    body: `<h1 style="color:${ORANGE};">Link sent</h1>
+    body: `<h1>Link sent</h1>
 <p>Texted a ${escapeHtml(formatMoney(amountCents))} payment link to ${escapeHtml(phone)}.</p>
 ${PAYMENT_NAV}`,
   });
 }
 
 function paymentErrorPage({ message }) {
-  return page({
+  return framed({
     title: "Couldn't send link",
     body: `<h1 style="color:${RED};">Couldn't send link</h1>
 <p>${escapeHtml(message)}</p>
-<p><a href="/payments/send">Try again</a></p>`,
+<p><a class="btn" href="/payments/send">Try again</a></p>`,
   });
 }
 
@@ -213,13 +169,13 @@ function paymentErrorPage({ message }) {
 // customer can still be sent it another way, instead of creating a second
 // invoice by retrying.
 function paymentSmsFailedPage({ phone, amountCents, url, reason }) {
-  return page({
+  return framed({
     title: "Text didn't send",
     body: `<h1 style="color:${RED};">Invoice created, but the text didn't send</h1>
 <p>A ${escapeHtml(formatMoney(amountCents))} invoice was created for ${escapeHtml(phone)}, but texting the link failed:</p>
 <p style="color:#666;">${escapeHtml(reason)}</p>
 <p>The link still works. Copy it and send it another way, rather than creating a second invoice:</p>
-<p><input type="text" readonly value="${escapeHtml(url)}" style="width:100%; box-sizing:border-box; padding:8px;"></p>
+<p><input type="text" readonly value="${escapeHtml(url)}"></p>
 ${PAYMENT_NAV}`,
   });
 }
@@ -227,9 +183,9 @@ ${PAYMENT_NAV}`,
 // An identical link went out moments ago. Nothing was created; offer an
 // explicit "yes, send another" rather than silently doing it twice.
 function paymentDuplicatePage({ phone, amount, note, previousAt, csrfToken }) {
-  return page({
+  return framed({
     title: "Already sent",
-    body: `<h1 style="color:${ORANGE};">That link was just sent</h1>
+    body: `<h1>That link was just sent</h1>
 <p>A ${escapeHtml(formatMoney(Math.round(amount * 100)))} link went to ${escapeHtml(phone)} at ${escapeHtml(formatDateTime(previousAt))}. Nothing new was created.</p>
 <form method="POST" action="/payments/send">
 ${csrfField(csrfToken)}
@@ -237,16 +193,16 @@ ${csrfField(csrfToken)}
 <input type="hidden" name="amount" value="${escapeHtml(amount)}">
 <input type="hidden" name="note" value="${escapeHtml(note)}">
 <input type="hidden" name="confirm_duplicate" value="1">
-<button type="submit">Send a second link anyway</button>
+<button type="submit" class="btn btn-orange">Send a second link anyway</button>
 </form>
 <p><a href="/payments">Payment history</a></p>`,
   });
 }
 
 function paymentInProgressPage() {
-  return page({
+  return framed({
     title: "Already sending",
-    body: `<h1 style="color:${ORANGE};">Already sending</h1>
+    body: `<h1>Already sending</h1>
 <p>That exact link is being created right now from another click. Check payment history in a few seconds before sending again.</p>
 <p><a href="/payments">Payment history</a></p>`,
   });
@@ -273,7 +229,7 @@ function depositAction({ csrfToken, orderId, action, label }) {
 ${csrfField(csrfToken)}
 <input type="hidden" name="order_id" value="${escapeHtml(orderId)}">
 <input type="hidden" name="action" value="${escapeHtml(action)}">
-<button type="submit">${escapeHtml(label)}</button>
+<button type="submit" class="btn btn-small">${escapeHtml(label)}</button>
 </form>`;
 }
 
@@ -374,33 +330,32 @@ function paymentsHistoryPage({
 </tr>`;
     })
     .join("");
-  return page({
+  return framed({
     title: "Payments",
-    maxWidth: 1000,
-    body: `<h1 style="color:${ORANGE};">Deposits &amp; payment links</h1>
-<p><a href="/">Home</a> &middot; <a href="/payments/send">Send a new link</a></p>
-${noticeText ? `<p style="background:#111; color:#fff; padding:10px 14px;">${escapeHtml(noticeText)}</p>` : ""}
+    wide: true,
+    body: `<h1>Deposits &amp; payment links</h1>
+${PAY_TABS}
+${noticeText ? `<p class="notice">${escapeHtml(noticeText)}</p>` : ""}
 
 <h2>Deposits on account${waiting ? ` <span style="color:${RED};">(${waiting} need${waiting === 1 ? "s" : ""} you)</span>` : ""}</h2>
 <p style="color:#444;">A deposit is held as <strong>store credit</strong> on the customer's Shopify profile. It gets there two ways: a paid text payment link, or ringing up the <strong>Customer Deposit</strong> item (SKU ${escapeHtml(depositSku)}) in Shopify POS with the customer attached. At pickup, choose <strong>Store credit</strong> as the payment method. To cancel a deposit, refund the deposit order in Shopify and the credit comes back off by itself.</p>
-<table border="1" cellpadding="8" style="border-collapse: collapse; width: 100%;">
+<div class="table-wrap"><table class="table">
 <tr><th>Order</th><th>Note</th><th>Store credit issued</th><th>Status</th><th></th></tr>
 ${accountRows || `<tr><td colspan="5" style="color:#666;">No deposits yet.</td></tr>`}
-</table>
-<form method="POST" action="/payments/deposits" style="margin: 14px 0 30px;">
+</table></div>
+<form method="POST" action="/payments/deposits" class="row">
 ${csrfField(csrfToken)}
 <input type="hidden" name="action" value="recheck">
-<label>Deposit not showing? Check an order:
-<input type="text" name="order_name" placeholder="#1234" maxlength="21" required style="padding:6px; width:110px;">
-</label>
-<button type="submit">Check</button>
+<label for="recheck-order" style="align-self:center;">Deposit not showing? Check an order:</label>
+<input id="recheck-order" type="text" name="order_name" placeholder="#1234" maxlength="21" required style="max-width:120px;">
+<button type="submit" class="btn btn-small">Check</button>
 </form>
 
 <h2>Payment links</h2>
-<table border="1" cellpadding="8" style="border-collapse: collapse; width: 100%;">
+<div class="table-wrap"><table class="table">
 <tr><th>Sent</th><th>Phone</th><th>Amount</th><th>Note</th><th>Status</th><th>Shopify order</th><th>Store credit</th></tr>
-${linkRows}
-</table>`,
+${linkRows || `<tr><td colspan="7" style="color:#666;">No payment links yet.</td></tr>`}
+</table></div>`,
   });
 }
 
@@ -423,8 +378,6 @@ module.exports = {
   formatMoney,
   loginPage,
   loginConfirmPage,
-  homePage,
-  needsReplyPage,
   sendPaymentPage,
   paymentSentPage,
   paymentErrorPage,

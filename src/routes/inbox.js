@@ -13,6 +13,7 @@ const asyncHandler = require("./asyncHandler");
 const auth = require("../auth");
 const security = require("../security");
 const appViews = require("../appViews");
+const { createFrame, formatNumber } = require("../appFrame");
 const { sendPaymentLinkSchema, validate } = require("../validation");
 const { normalizePhone } = require("../phone");
 
@@ -48,40 +49,10 @@ const schemas = {
   id: z.object({ id: z.coerce.number().int().positive() }),
 };
 
-function connections({ twilioMessages }) {
-  return {
-    shopify: Boolean(
-      process.env.SHOPIFY_STORE_DOMAIN && process.env.SHOPIFY_CLIENT_ID && process.env.SHOPIFY_CLIENT_SECRET,
-    ),
-    twilio: Boolean(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && twilioMessages.shopNumber()),
-    hubtiger: Boolean(process.env.HUBTIGER_INCOMING_SMS_WEBHOOK_URL),
-    shopNumber: formatNumber(twilioMessages.shopNumber()),
-  };
-}
-
-function formatNumber(e164) {
-  const m = /^\+1(\d{3})(\d{3})(\d{4})$/.exec(String(e164 || ""));
-  return m ? `(${m[1]}) ${m[2]}-${m[3]}` : e164 || null;
-}
-
 function createInboxRouter({ db, inbox, twilioMessages, client }) {
   const router = express.Router();
 
-  // Who's sending: one login for the shop, so staff pick their name.
-  async function currentStaff(req) {
-    const staff = await db.getStaffMembers();
-    let staffName = req.session.staffName;
-    if (!staff.some((s) => s.name === staffName)) {
-      staffName = staff.length ? staff[0].name : null;
-      req.session.staffName = staffName;
-    }
-    return { staff, staffName };
-  }
-
-  async function shell(req) {
-    const { staff, staffName } = await currentStaff(req);
-    return { csrfToken: security.csrfToken(req), staff, staffName, connections: connections({ twilioMessages }) };
-  }
+  const { shell, currentStaff } = createFrame({ db, twilioMessages });
 
   // JSON responses for the inbox. Errors written for staff (InboxError,
   // DepositError) are shown as-is; anything else is logged, not shown.
