@@ -141,4 +141,21 @@ async function searchCustomers(text) {
   }));
 }
 
-module.exports = { namesForPhones, customerPanel, searchCustomers, readConsentNote };
+// The customer POS is showing (by its numeric ID): name and the phone number
+// to text. Null if there's no such customer.
+async function customerById(numericId) {
+  const id = String(numericId || "");
+  if (!/^[0-9]{1,20}$/.test(id)) return null;
+  const data = await adminGraphQL(
+    `query PosCustomer($id: ID!) {
+      customer(id: $id) { id displayName defaultPhoneNumber { phoneNumber } }
+    }`,
+    { id: `gid://shopify/Customer/${id}` },
+  );
+  const c = data && data.customer;
+  if (!c) return null;
+  const raw = c.defaultPhoneNumber && c.defaultPhoneNumber.phoneNumber;
+  return { name: c.displayName || null, phone: raw ? normalizePhone(raw) : null };
+}
+
+module.exports = { namesForPhones, customerPanel, searchCustomers, readConsentNote, customerById };
