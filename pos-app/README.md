@@ -15,20 +15,20 @@ Replies go through the same server rules as the web inbox (STOP, consent,
 Shopify NO note). Photos, pay links, team notes and settings stay in the web
 app.
 
-## Redeploying
+## Deploying
 
-Needs Node 20+ and the Shopify CLI, signed in to the Shopify organisation
-that owns the app.
+GitHub deploys it: `.github/workflows/deploy-pos.yml` runs whenever
+something under `pos-app/` changes on `main`, or by hand from the Actions
+tab ("Deploy POS extension" > Run workflow).
 
-```
-cd pos-app
-shopify app config link --client-id <SHOPIFY_CLIENT_ID>   # once; pulls the app's live settings into shopify.app.toml
-cd extensions/texts && npm install && cd ../..
-shopify app deploy
-```
+It needs one repository secret, `SHOPIFY_SERVICE_ACCOUNT_TOKEN`: a Shopify
+service account with the **App development** permission (Shopify admin >
+Settings > Users > Security > Service accounts). Without it the workflow
+says so and deploys nothing.
 
-`config link` must run first so `shopify.app.toml` matches the app's live
-settings (scopes, URLs). Deploying a hand-written toml could change them.
+`shopify.app.production.toml` mirrors the app's live settings in the Dev
+Dashboard (name, URL, scopes). A deploy applies whatever is in that file, so
+change scopes there deliberately, never by accident.
 
 ## After deploying
 

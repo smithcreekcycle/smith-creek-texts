@@ -1,0 +1,59 @@
+# Deploys the POS "Texts" extension (pos-app/) to the Smith Creek Texts app.
+#
+# Runs when something under pos-app/ changes on main, or by hand from the
+# Actions tab. Needs one repository secret, SHOPIFY_SERVICE_ACCOUNT_TOKEN: a
+# Shopify service account with the App development permission
+# (Shopify admin > Settings > Users > Security > Service accounts). Until it
+# exists the job explains that and stops without failing.
+
+name: Deploy POS extension
+
+on:
+  push:
+    branches: [main]
+    paths: ["pos-app/**", ".github/workflows/deploy-pos.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-pos
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pos-app
+    env:
+      SHOPIFY_SERVICE_ACCOUNT_TOKEN: ${{ secrets.SHOPIFY_SERVICE_ACCOUNT_TOKEN }}
+    steps:
+      - name: Check the deploy token is set
+        id: token
+        run: |
+          if [ -z "$SHOPIFY_SERVICE_ACCOUNT_TOKEN" ]; then
+            echo "::notice::SHOPIFY_SERVICE_ACCOUNT_TOKEN isn't set, so nothing was deployed. Add it under Settings > Secrets and variables > Actions."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+        working-directory: .
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.ready == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.token.outputs.ready == 'true'
+        with:
+          node-version: 22
+      - name: Install extension dependencies
+        if: steps.token.outputs.ready == 'true'
+        run: npm install --no-audit --no-fund
+      - name: Install Shopify CLI
+        if: steps.token.outputs.ready == 'true'
+        run: npm install -g @shopify/cli@latest
+      - name: Deploy
+        if: steps.token.outputs.ready == 'true'
+        env:
+          COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+        run: shopify app deploy --config production --allow-updates --source-control-url "$COMMIT_URL"
