@@ -872,6 +872,48 @@ form.row input {
   max-width: 260px;
 }
 
+/* ---- Payment pages ---- */
+.page-wide {
+  max-width: 1200px;
+}
+.pay-tabs {
+  margin: 0;
+}
+label.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-weight: 600;
+  font-size: 13px;
+}
+.table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+table.table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 14px;
+}
+table.table th,
+table.table td {
+  text-align: left;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+table.table th {
+  background: var(--grey);
+  font-family: Archivo, Arial, sans-serif;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+table.table tr:last-child td {
+  border-bottom: none;
+}
+
 /* ---- Phones and small screens: one pane at a time ---- */
 @media (max-width: 1180px) {
   .inbox {
