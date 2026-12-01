@@ -172,6 +172,29 @@ Store sales channel.
   can't send the same one twice. A text more than 30 minutes late (the free
   Render instance was asleep) is marked missed rather than sent late.
 
+## The Shopify POS "Texts" extension
+
+- **`/api/pos/*` is the only API that accepts cross-site requests**, and only
+  from Shopify's extension origins (`cdn.shopify.com`,
+  `extensions.shopifycdn.com`). No cookies are used or accepted there.
+- **Every request needs a Shopify session token** (src/posAuth.js): HS256
+  with this app's client secret, `aud` = this app's client ID, `iss` and
+  `dest` both this store, `exp`/`nbf` checked with 10 seconds of clock
+  leeway, and tokens claiming to live longer than 5 minutes are refused. A
+  web-app login cookie does not work there, and a POS token does not work on
+  the web app's API.
+- **POS only issues a token to a Shopify account that has been given access
+  to the app**, so a POS login without that permission can't use Texts.
+- **Same sending rules as the web inbox**: STOP, consent and the Shopify NO
+  note are enforced on the server. The POS API is narrower: list, read,
+  reply, mark read, customer lookup by ID. No photos, pay links, notes or
+  settings.
+- **Who sent it**: the tablet picks a name from Settings > Team (or "POS");
+  the server ignores names that aren't on the team list, and logs the
+  Shopify user ID from the token with each send.
+- **Limits**: 240 reads and 40 sends a minute per IP; same Canada/US rule as
+  the staff pages.
+
 ## Input and output handling
 
 - All SQL is parameterized (`pg`'s `$1`/`$2` placeholders) - user input is

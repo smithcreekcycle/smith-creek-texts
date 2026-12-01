@@ -34,6 +34,7 @@ const { createStoreCreditService } = require("./storeCredit");
 const createPaymentWebhookRouter = require("./routes/paymentWebhooks");
 const createShopifyWebhookRouter = require("./routes/shopifyWebhooks");
 const createInboxRouter = require("./routes/inbox");
+const { createPosRouter } = require("./routes/pos");
 const twilioMessages = require("./twilioMessages");
 const shopifyCustomers = require("./shopifyCustomers");
 const { createInbox } = require("./inbox");
@@ -134,6 +135,10 @@ function buildApp({ deposits, storeCredit, inbox, twilioClient } = createService
 
   // 3. Twilio webhooks: machine-to-machine, never need a session.
   app.use(createTwilioWebhookRouter({ db, inbox }));
+
+  // 3b. The POS "Texts" extension: no cookies or session; each request
+  //     carries a token Shopify POS signed with this app's client secret.
+  app.use(createPosRouter({ db, inbox }));
 
   // The inbox's script and styles. Static, public, no secrets.
   app.use("/static", express.static(path.join(__dirname, "..", "public"), { maxAge: "1h", index: false }));

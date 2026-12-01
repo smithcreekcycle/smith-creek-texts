@@ -1,0 +1,35 @@
+api_version = "2026-10"
+
+[[extensions]]
+type = "ui_extension"
+name = "Texts"
+handle = "texts"
+description = "Text customers from Shopify POS through Smith Creek Texts."
+
+# Home screen: a tile with the number of conversations waiting on the shop,
+# opening the inbox.
+[[extensions.targeting]]
+target = "pos.home.tile.render"
+module = "./src/Tile.jsx"
+
+[[extensions.targeting]]
+target = "pos.home.modal.render"
+module = "./src/HomeModal.jsx"
+
+# Customer screen: "Text customer" in the action menu.
+[[extensions.targeting]]
+target = "pos.customer-details.action.menu-item.render"
+module = "./src/MenuItem.jsx"
+
+[[extensions.targeting]]
+target = "pos.customer-details.action.render"
+module = "./src/CustomerModal.jsx"
+
+# Order screen: "Text customer" for the order's customer.
+[[extensions.targeting]]
+target = "pos.order-details.action.menu-item.render"
+module = "./src/MenuItem.jsx"
+
+[[extensions.targeting]]
+target = "pos.order-details.action.render"
+module = "./src/OrderModal.jsx"
