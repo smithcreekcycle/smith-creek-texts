@@ -115,6 +115,88 @@ async function initSchema() {
   await pool.query(
     `CREATE INDEX IF NOT EXISTS store_credit_ledger_order_idx ON store_credit_ledger (shopify_order_id, id)`,
   );
+  // ---- Inbox ----------------------------------------------------------------
+  // Message text itself is NOT stored here: conversations are read live from
+  // Twilio (see twilioMessages.js), so Twilio's retention setting stays the
+  // single source of truth. These tables hold only what Twilio can't: who
+  // read, sent, owns or noted what. The exceptions are texts scheduled for
+  // later (the text has to wait somewhere) and team notes.
+  await pool.query(`ALTER TABLE thread_status ADD COLUMN IF NOT EXISTS last_read_at TIMESTAMPTZ`);
+  await pool.query(`ALTER TABLE thread_status ADD COLUMN IF NOT EXISTS assigned_to TEXT`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS message_meta (
+      message_sid TEXT PRIMARY KEY,
+      phone TEXT NOT NULL,
+      staff_name TEXT,
+      kind TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS team_notes (
+      id SERIAL PRIMARY KEY,
+      phone TEXT NOT NULL,
+      staff_name TEXT,
+      body TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS team_notes_phone_idx ON team_notes (phone, created_at)`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS scheduled_texts (
+      id SERIAL PRIMARY KEY,
+      phone TEXT NOT NULL,
+      body TEXT NOT NULL,
+      media_token TEXT,
+      staff_name TEXT,
+      send_at TIMESTAMPTZ NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      message_sid TEXT,
+      error TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS scheduled_texts_due_idx ON scheduled_texts (status, send_at)`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS saved_replies (
+      id SERIAL PRIMARY KEY,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS staff_members (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+  `);
+  await pool.query(`INSERT INTO staff_members (name) VALUES ('Brian') ON CONFLICT (name) DO NOTHING`);
+  // Photos staff attach to a text. Twilio has to fetch the picture from a
+  // public address, so each one is served at an unguessable URL (see
+  // routes/inbox.js) and expires after a week.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS media_uploads (
+      token TEXT PRIMARY KEY,
+      content_type TEXT NOT NULL,
+      bytes BYTEA NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      expires_at TIMESTAMPTZ NOT NULL
+    )
+  `);
+  // Consent recorded in this app when staff start a conversation with a
+  // number that has never texted the shop. The staff process records the
+  // same thing as a note on the Shopify customer.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS sms_consent (
+      phone TEXT PRIMARY KEY,
+      method TEXT NOT NULL,
+      staff_name TEXT,
+      recorded_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+  `);
   // Single-use magic-link login tokens. Rows are cheap to accumulate; the
   // table stays tiny, so old ones aren't pruned.
   await pool.query(`
@@ -166,6 +248,236 @@ async function getResolvedAt(phoneNumber) {
   if (!pool) return null;
   const { rows } = await pool.query(`SELECT resolved_at FROM thread_status WHERE phone_number = $1`, [phoneNumber]);
   return rows[0] && rows[0].resolved_at ? rows[0].resolved_at : null;
+}
+
+// ---- Inbox ---------------------------------------------------------------------
+
+// Read state, assignment and "done" for many numbers at once.
+async function getThreadStates(phones) {
+  if (!pool || phones.length === 0) return new Map();
+  const { rows } = await pool.query(
+    `SELECT phone_number, resolved_at, last_read_at, assigned_to FROM thread_status WHERE phone_number = ANY($1::text[])`,
+    [phones],
+  );
+  return new Map(rows.map((r) => [r.phone_number, r]));
+}
+
+async function markThreadRead(phone) {
+  if (!pool) return;
+  await pool.query(
+    `INSERT INTO thread_status (phone_number, last_read_at) VALUES ($1, now())
+     ON CONFLICT (phone_number) DO UPDATE SET last_read_at = now()`,
+    [phone],
+  );
+}
+
+async function assignThread(phone, staffName) {
+  if (!pool) return;
+  await pool.query(
+    `INSERT INTO thread_status (phone_number, assigned_to) VALUES ($1, $2)
+     ON CONFLICT (phone_number) DO UPDATE SET assigned_to = $2`,
+    [phone, staffName || null],
+  );
+}
+
+async function reopenThread(phone) {
+  if (!pool) return;
+  await pool.query(`UPDATE thread_status SET resolved_at = NULL WHERE phone_number = $1`, [phone]);
+}
+
+async function recordMessageMeta({ messageSid, phone, staffName, kind }) {
+  if (!pool || !messageSid) return;
+  await pool.query(
+    `INSERT INTO message_meta (message_sid, phone, staff_name, kind) VALUES ($1, $2, $3, $4)
+     ON CONFLICT (message_sid) DO NOTHING`,
+    [messageSid, phone, staffName || null, kind],
+  );
+}
+
+async function getMessageMeta(sids) {
+  if (!pool || sids.length === 0) return new Map();
+  const { rows } = await pool.query(
+    `SELECT message_sid, staff_name, kind FROM message_meta WHERE message_sid = ANY($1::text[])`,
+    [sids],
+  );
+  return new Map(rows.map((r) => [r.message_sid, r]));
+}
+
+async function addTeamNote({ phone, staffName, body }) {
+  if (!pool) return null;
+  const { rows } = await pool.query(
+    `INSERT INTO team_notes (phone, staff_name, body) VALUES ($1, $2, $3) RETURNING id, phone, staff_name, body, created_at`,
+    [phone, staffName || null, body],
+  );
+  return rows[0];
+}
+
+async function getTeamNotes(phone) {
+  if (!pool) return [];
+  const { rows } = await pool.query(
+    `SELECT id, staff_name, body, created_at FROM team_notes WHERE phone = $1 ORDER BY created_at`,
+    [phone],
+  );
+  return rows;
+}
+
+async function getVoicemailsFor(phone) {
+  if (!pool) return [];
+  const { rows } = await pool.query(
+    `SELECT call_sid, duration_seconds, received_at, recording_url IS NOT NULL AS has_recording
+     FROM calls WHERE from_number = $1 ORDER BY received_at`,
+    [phone],
+  );
+  return rows;
+}
+
+async function getRecentVoicemailNumbers() {
+  if (!pool) return [];
+  const { rows } = await pool.query(
+    `SELECT from_number, max(received_at) AS last_at FROM calls
+     WHERE received_at > now() - interval '60 days' GROUP BY from_number`,
+  );
+  return rows;
+}
+
+async function getVoicemailRecordingUrl(callSid) {
+  if (!pool) return null;
+  const { rows } = await pool.query(`SELECT recording_url FROM calls WHERE call_sid = $1`, [callSid]);
+  return rows[0] ? rows[0].recording_url : null;
+}
+
+async function scheduleText({ phone, body, mediaToken, staffName, sendAt }) {
+  if (!pool) return null;
+  const { rows } = await pool.query(
+    `INSERT INTO scheduled_texts (phone, body, media_token, staff_name, send_at) VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, body, staff_name, send_at, status`,
+    [phone, body, mediaToken || null, staffName || null, sendAt],
+  );
+  return rows[0];
+}
+
+async function getScheduledFor(phone) {
+  if (!pool) return [];
+  const { rows } = await pool.query(
+    `SELECT id, body, staff_name, send_at, status, error FROM scheduled_texts
+     WHERE phone = $1 AND status IN ('pending', 'missed', 'failed') ORDER BY send_at`,
+    [phone],
+  );
+  return rows;
+}
+
+async function cancelScheduled(id, phone) {
+  if (!pool) return false;
+  const { rowCount } = await pool.query(
+    `UPDATE scheduled_texts SET status = 'cancelled', updated_at = now()
+     WHERE id = $1 AND phone = $2 AND status IN ('pending', 'missed', 'failed')`,
+    [id, phone],
+  );
+  return rowCount > 0;
+}
+
+// Takes due texts off the queue. Each row is claimed by exactly one caller
+// (the status moves out of 'pending' in the same statement), so a second
+// copy of the app or an overlapping timer can never send it twice. Texts
+// more than `lateMinutes` overdue (the app was asleep) are marked missed
+// instead: a reminder that arrives hours late, or at night, is worse than
+// none.
+async function claimDueScheduledTexts({ lateMinutes, limit = 20 }) {
+  if (!pool) return [];
+  await pool.query(
+    `UPDATE scheduled_texts SET status = 'missed', updated_at = now()
+     WHERE status = 'pending' AND send_at < now() - make_interval(mins => $1)`,
+    [lateMinutes],
+  );
+  const { rows } = await pool.query(
+    `UPDATE scheduled_texts SET status = 'sending', updated_at = now()
+     WHERE id IN (
+       SELECT id FROM scheduled_texts WHERE status = 'pending' AND send_at <= now()
+       ORDER BY send_at LIMIT $1 FOR UPDATE SKIP LOCKED
+     )
+     RETURNING id, phone, body, media_token, staff_name`,
+    [limit],
+  );
+  return rows;
+}
+
+async function finishScheduledText(id, { messageSid, error }) {
+  if (!pool) return;
+  await pool.query(
+    `UPDATE scheduled_texts SET status = $2, message_sid = $3, error = $4, updated_at = now() WHERE id = $1`,
+    [id, error ? "failed" : "sent", messageSid || null, error ? String(error).slice(0, 300) : null],
+  );
+}
+
+async function getSavedReplies() {
+  if (!pool) return [];
+  const { rows } = await pool.query(`SELECT id, title, body FROM saved_replies ORDER BY lower(title)`);
+  return rows;
+}
+
+async function addSavedReply({ title, body }) {
+  if (!pool) return;
+  await pool.query(`INSERT INTO saved_replies (title, body) VALUES ($1, $2)`, [title, body]);
+}
+
+async function deleteSavedReply(id) {
+  if (!pool) return;
+  await pool.query(`DELETE FROM saved_replies WHERE id = $1`, [id]);
+}
+
+async function getStaffMembers() {
+  if (!pool) return [];
+  const { rows } = await pool.query(`SELECT id, name FROM staff_members ORDER BY lower(name)`);
+  return rows;
+}
+
+async function addStaffMember(name) {
+  if (!pool) return;
+  await pool.query(`INSERT INTO staff_members (name) VALUES ($1) ON CONFLICT (name) DO NOTHING`, [name]);
+}
+
+async function removeStaffMember(id) {
+  if (!pool) return;
+  // Always keep at least one name to send as.
+  await pool.query(`DELETE FROM staff_members WHERE id = $1 AND (SELECT count(*) FROM staff_members) > 1`, [id]);
+}
+
+async function saveMediaUpload({ token, contentType, bytes, expiresAt }) {
+  if (!pool) return;
+  await pool.query(`INSERT INTO media_uploads (token, content_type, bytes, expires_at) VALUES ($1, $2, $3, $4)`, [
+    token,
+    contentType,
+    bytes,
+    expiresAt,
+  ]);
+  // Housekeeping: nothing needs a photo after it has expired.
+  await pool.query(`DELETE FROM media_uploads WHERE expires_at < now()`);
+}
+
+async function getMediaUpload(token) {
+  if (!pool) return null;
+  const { rows } = await pool.query(
+    `SELECT content_type, bytes FROM media_uploads WHERE token = $1 AND expires_at > now()`,
+    [token],
+  );
+  return rows[0] || null;
+}
+
+async function recordConsent({ phone, method, staffName }) {
+  if (!pool) return;
+  await pool.query(
+    `INSERT INTO sms_consent (phone, method, staff_name) VALUES ($1, $2, $3)
+     ON CONFLICT (phone) DO UPDATE SET method = $2, staff_name = $3, recorded_at = now()`,
+    [phone, method, staffName || null],
+  );
+}
+
+async function getConsent(phone) {
+  if (!pool) return null;
+  const { rows } = await pool.query(`SELECT method, staff_name, recorded_at FROM sms_consent WHERE phone = $1`, [
+    phone,
+  ]);
+  return rows[0] || null;
 }
 
 // ---- Deposits: Stripe (dormant backup path, unchanged) -----------------------
@@ -537,6 +849,32 @@ module.exports = {
   settleFrozenOrderDeposit,
   recordStoreCreditLedger,
   getRecentOrderDeposits,
+  getThreadStates,
+  markThreadRead,
+  assignThread,
+  reopenThread,
+  recordMessageMeta,
+  getMessageMeta,
+  addTeamNote,
+  getTeamNotes,
+  getVoicemailsFor,
+  getRecentVoicemailNumbers,
+  getVoicemailRecordingUrl,
+  scheduleText,
+  getScheduledFor,
+  cancelScheduled,
+  claimDueScheduledTexts,
+  finishScheduledText,
+  getSavedReplies,
+  addSavedReply,
+  deleteSavedReply,
+  getStaffMembers,
+  addStaffMember,
+  removeStaffMember,
+  saveMediaUpload,
+  getMediaUpload,
+  recordConsent,
+  getConsent,
   createLoginToken,
   consumeLoginToken,
 };
