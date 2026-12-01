@@ -12,7 +12,7 @@ const { maskPhone } = require("../phone");
 // that, so a slow relay can never cost us the reply to Twilio.
 const HUBTIGER_TIMEOUT_MS = 8_000;
 
-function createTwilioWebhookRouter({ db }) {
+function createTwilioWebhookRouter({ db, inbox = null }) {
   const router = express.Router();
   const verified = security.requireTwilioSignature;
 
@@ -24,7 +24,8 @@ function createTwilioWebhookRouter({ db }) {
       const { From, MessageSid } = req.body || {};
       // The message text itself stays out of the logs.
       console.log("Incoming SMS", { from: maskPhone(From), MessageSid });
-      // TODO: store the message, notify staff, run automation rules.
+      // The inbox reads conversations live from Twilio; tell it to look again.
+      if (inbox) inbox.invalidate(From);
 
       // Relay to Hubtiger so job cards stay in sync.
       const hubtigerUrl = process.env.HUBTIGER_INCOMING_SMS_WEBHOOK_URL;
@@ -49,8 +50,9 @@ function createTwilioWebhookRouter({ db }) {
 
   // Delivery/status updates for texts we sent.
   router.post("/webhooks/twilio-status", verified, (req, res) => {
-    const { MessageSid, MessageStatus, ErrorCode } = req.body || {};
+    const { MessageSid, MessageStatus, ErrorCode, To } = req.body || {};
     console.log("Twilio status callback", { MessageSid, MessageStatus, ErrorCode });
+    if (inbox) inbox.invalidate(To);
     res.sendStatus(200);
   });
 
@@ -91,6 +93,7 @@ function createTwilioWebhookRouter({ db }) {
       } catch (err) {
         console.error("Failed to log voicemail", err.message);
       }
+      if (inbox) inbox.invalidate(From);
       const twiml = new twilio.twiml.VoiceResponse();
       twiml.say("Thanks, we got your message. Goodbye.");
       twiml.hangup();
