@@ -10,6 +10,8 @@ const asyncHandler = require("./asyncHandler");
 const auth = require("../auth");
 const security = require("../security");
 const views = require("../views");
+const appViews = require("../appViews");
+const { createFrame } = require("../appFrame");
 const { getAccessToken } = require("../shopify");
 const { sendPaymentLinkSchema, depositActionSchema, validate } = require("../validation");
 
@@ -44,8 +46,15 @@ function noticeFor(result) {
   }
 }
 
-function createStaffRouter({ db, deposits, storeCredit }) {
+function createStaffRouter({ db, deposits, storeCredit, twilioMessages }) {
   const router = express.Router();
+  const { shell } = createFrame({ db, twilioMessages });
+
+  // Payment pages sit inside the app frame, with the left-hand menu.
+  async function render(req, res, view, status = 200) {
+    const html = appViews.appShell({ ...(await shell(req)), title: view.title, active: "payments", body: view.body });
+    return res.status(status).type("html").send(html);
+  }
 
   // Manual check that the Shopify client-credentials grant works.
   router.get(
@@ -62,10 +71,14 @@ function createStaffRouter({ db, deposits, storeCredit }) {
     }),
   );
 
-  router.get("/payments/send", staffOnly, (req, res) => {
-    const phone = typeof req.query.phone === "string" ? req.query.phone : "";
-    res.type("html").send(views.sendPaymentPage({ phone, csrfToken: security.csrfToken(req) }));
-  });
+  router.get(
+    "/payments/send",
+    staffOnly,
+    asyncHandler(async (req, res) => {
+      const phone = typeof req.query.phone === "string" ? req.query.phone : "";
+      await render(req, res, views.sendPaymentPage({ phone, csrfToken: security.csrfToken(req) }));
+    }),
+  );
 
   router.post(
     "/payments/send",
@@ -76,10 +89,7 @@ function createStaffRouter({ db, deposits, storeCredit }) {
       const body = req.body || {};
       const { data, error: validationError } = validate(sendPaymentLinkSchema, body);
       if (validationError) {
-        return res
-          .status(400)
-          .type("html")
-          .send(views.paymentErrorPage({ message: validationError }));
+        return render(req, res, views.paymentErrorPage({ message: validationError }), 400);
       }
       const { phone, amount, note } = data;
       const amountCents = Math.round(amount * 100);
@@ -100,32 +110,34 @@ function createStaffRouter({ db, deposits, storeCredit }) {
           err && err.expose
             ? err.message
             : "Something went wrong creating the link, and nothing was texted. Try again; if it keeps happening, check the server logs.";
-        return res.status(502).type("html").send(views.paymentErrorPage({ message }));
+        return render(req, res, views.paymentErrorPage({ message }), 502);
       }
 
       switch (result.outcome) {
         case "sent":
-          return res.type("html").send(views.paymentSentPage({ phone, amountCents }));
+          return render(req, res, views.paymentSentPage({ phone, amountCents }));
         case "duplicate":
-          return res
-            .status(409)
-            .type("html")
-            .send(
-              views.paymentDuplicatePage({
-                phone,
-                amount,
-                note,
-                previousAt: result.previousAt,
-                csrfToken: security.csrfToken(req),
-              }),
-            );
+          return render(
+            req,
+            res,
+            views.paymentDuplicatePage({
+              phone,
+              amount,
+              note,
+              previousAt: result.previousAt,
+              csrfToken: security.csrfToken(req),
+            }),
+            409,
+          );
         case "in_progress":
-          return res.status(409).type("html").send(views.paymentInProgressPage());
+          return render(req, res, views.paymentInProgressPage(), 409);
         case "sms_failed":
-          return res
-            .status(502)
-            .type("html")
-            .send(views.paymentSmsFailedPage({ phone, amountCents, url: result.url, reason: result.reason }));
+          return render(
+            req,
+            res,
+            views.paymentSmsFailedPage({ phone, amountCents, url: result.url, reason: result.reason }),
+            502,
+          );
         default:
           throw new Error(`Unhandled sendPaymentLink outcome: ${result.outcome}`);
       }
@@ -138,7 +150,9 @@ function createStaffRouter({ db, deposits, storeCredit }) {
     staffOnly,
     asyncHandler(async (req, res) => {
       const [recent, orderDeposits] = await Promise.all([db.getRecentDeposits(), db.getRecentOrderDeposits()]);
-      res.type("html").send(
+      await render(
+        req,
+        res,
         views.paymentsHistoryPage({
           deposits: recent,
           orderDeposits,
