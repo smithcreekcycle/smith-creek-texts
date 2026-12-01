@@ -1,0 +1,16 @@
+# The "Smith Creek Texts" app in the Dev Dashboard. Everything below mirrors
+# the app's live settings as of version smith-creek-texts-1 (Nov 18, 2026),
+# so a deploy only adds the POS extension. Changing a value here changes the
+# live app on the next deploy - in particular the scopes.
+
+client_id = "c5d63d4c655122892917ae9ecc2b75ee"
+name = "Smith Creek Texts"
+application_url = "https://texts.smithcreekcycle.ca"
+embedded = false
+
+[access_scopes]
+scopes = "read_customers,read_orders,write_draft_orders,read_draft_orders,read_products,read_inventory"
+use_legacy_install_flow = false
+
+[webhooks]
+api_version = "2026-10"

@@ -1,0 +1,8 @@
+{
+  "name": "smith-creek-texts-pos",
+  "private": true,
+  "license": "UNLICENSED",
+  "workspaces": [
+    "extensions/*"
+  ]
+}
