@@ -180,7 +180,7 @@ function buildApp({ deposits, storeCredit, inbox, twilioClient } = createService
   );
   app.use(createLoginRouter());
   app.use(createInboxRouter({ db, inbox, twilioMessages, client: twilioClient }));
-  app.use(createStaffRouter({ db, deposits, storeCredit }));
+  app.use(createStaffRouter({ db, deposits, storeCredit, twilioMessages }));
 
   // 6. Catch-alls, after every real route.
   app.use((_req, res) => {
