@@ -16,6 +16,10 @@ Twilio (texts and voicemail), Shopify (customers and orders), Hubtiger
   phone. Texts can't go to anyone who replied STOP, and a number with no
   consent on file needs staff to record it first (a confirmation text goes
   out before the message).
+- **Shopify POS** - a "Texts" tile on the POS home screen (with how many
+  conversations need a reply) and "Text customer" on customer and order
+  screens. Staff reply right in POS without logging in to the web app. The
+  extension lives in `pos-app/`; see `pos-app/README.md` to redeploy it.
 - **Settings** - saved replies, the team names staff send as, and the
   switch that points incoming texts at this app.
 - **Workshop and automatic texts** - shown as not connected: Hubtiger has
@@ -54,6 +58,8 @@ Twilio (texts and voicemail), Shopify (customers and orders), Hubtiger
 | `src/shopifyCustomers.js` | Customer names, the customer panel and customer search from Shopify |
 | `src/routes/inbox.js` | Inbox, Workshop, Automatic texts and Settings pages, `/api/inbox/*`, public `/m/<token>` photos |
 | `src/appViews.js`, `public/` | The app frame and pages; the inbox screen is drawn in the browser by `public/inbox.js` |
+| `src/routes/pos.js`, `src/posAuth.js` | The API behind the POS extension and its token check |
+| `pos-app/extensions/texts/` | The Shopify POS extension (tile, inbox, Text customer) |
 | `src/routes/staff.js` | Payment pages |
 | `src/views.js` | Login and payment page HTML |
 | `src/db.js` | Schema and every SQL query |
