@@ -133,8 +133,9 @@ function createDepositService({ db, payments, shopifyOrders, storeCredit, sms, l
         );
       }
 
+      let message;
       try {
-        await sms.sendSms(
+        message = await sms.sendSms(
           phone,
           `Smith Creek Cycle: here's your secure payment link${note ? ` for ${note}` : ""}: ${invoice.url}`,
         );
@@ -145,7 +146,7 @@ function createDepositService({ db, payments, shopifyOrders, storeCredit, sms, l
         });
         return { outcome: "sms_failed", url: invoice.url, reason: err.message };
       }
-      return { outcome: "sent", url: invoice.url };
+      return { outcome: "sent", url: invoice.url, messageSid: message && message.sid ? message.sid : null };
     } finally {
       inFlight.delete(key);
     }

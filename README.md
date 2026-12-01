@@ -6,8 +6,20 @@ Twilio (texts and voicemail), Shopify (customers and orders), Hubtiger
 
 ## What it does today
 
-- **Needs reply** - who has texted or left a voicemail and hasn't been
-  answered yet.
+- **Inbox** - every customer conversation on the shop number, read live
+  from Twilio and named from Shopify. Filters for needs reply, unread and
+  assigned to me; search by name or number. Open a conversation to see the
+  whole thread (texts, photos, voicemails, team notes, payment links) and a
+  customer panel with their Shopify orders. Reply with saved replies, a
+  photo, a pay link, send later, or leave a team note the customer never
+  sees. Assign a conversation, mark it done, start a new text. Works on a
+  phone. Texts can't go to anyone who replied STOP, and a number with no
+  consent on file needs staff to record it first (a confirmation text goes
+  out before the message).
+- **Settings** - saved replies, the team names staff send as, and the
+  switch that points incoming texts at this app.
+- **Workshop and automatic texts** - shown as not connected: Hubtiger has
+  no API this app can use yet.
 - **Text a payment link** - staff enter a phone number and an amount; the
   customer gets a text with a link to a hosted invoice page.
 - **Deposits on the customer's account** - a deposit is held as Shopify
@@ -37,12 +49,17 @@ Twilio (texts and voicemail), Shopify (customers and orders), Hubtiger
 | `src/routes/paymentWebhooks.js` | `/webhooks/payments` (and the dormant Stripe webhook) |
 | `src/routes/twilioWebhooks.js` | Incoming texts, status callbacks, voicemail |
 | `src/routes/login.js` | Passwordless staff login |
-| `src/routes/staff.js` | Staff pages |
-| `src/views.js` | All HTML |
+| `src/inbox.js` | The inbox: conversations, sending rules (consent, STOP), send later, photos, notes |
+| `src/twilioMessages.js` | Reading and sending texts through Twilio, photo and voicemail fetches, incoming-text routing |
+| `src/shopifyCustomers.js` | Customer names, the customer panel and customer search from Shopify |
+| `src/routes/inbox.js` | Inbox, Workshop, Automatic texts and Settings pages, `/api/inbox/*`, public `/m/<token>` photos |
+| `src/appViews.js`, `public/` | The app frame and pages; the inbox screen is drawn in the browser by `public/inbox.js` |
+| `src/routes/staff.js` | Payment pages |
+| `src/views.js` | Login and payment page HTML |
 | `src/db.js` | Schema and every SQL query |
 | `src/security.js`, `src/auth.js` | Headers, rate limits, signatures, CSRF, sessions, geo check |
 | `src/validation.js`, `src/phone.js` | Form validation, phone number normalization |
-| `src/shopify.js`, `src/shopifyOrders.js`, `src/sms.js`, `src/needsReply.js` | Shopify and Twilio clients |
+| `src/shopify.js`, `src/shopifyOrders.js`, `src/sms.js` | Shopify and Twilio clients |
 | `src/stripePayments.js` | Dormant: the previous payment processor, kept as a fallback |
 
 `SECURITY.md` explains what protects the app and what is still open.

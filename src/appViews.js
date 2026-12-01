@@ -1,0 +1,273 @@
+// The app's main screens (Inbox, Workshop, Automatic texts, Settings), in
+// the look of the design mockup: black menu on the left, Smith Creek Cycle
+// in Archivo, "Texts" in Permanent Marker orange, white work area.
+//
+// The inbox itself is drawn in the browser by /static/inbox.js from the
+// JSON API in routes/inbox.js; these functions only produce the page frame.
+// Same rule as views.js: everything dynamic goes through escapeHtml().
+
+const { escapeHtml } = require("./views");
+
+const FONTS =
+  "https://fonts.googleapis.com/css2?family=Archivo:wght@600;800&family=Inter:wght@400;500;600;700&family=Permanent+Marker&display=swap";
+
+function navLink({ href, label, active, badge }) {
+  return `<a href="${escapeHtml(href)}" class="nav-link${active ? " active" : ""}"${active ? ' aria-current="page"' : ""}>
+<span>${escapeHtml(label)}</span>${badge ? `<span class="nav-badge" data-badge="${escapeHtml(badge)}"></span>` : ""}</a>`;
+}
+
+function statusRow(label, value, tone) {
+  return `<div class="status-row"><span>${escapeHtml(label)}</span><span class="status-${escapeHtml(tone)}">${escapeHtml(value)}</span></div>`;
+}
+
+// `connections` is { shopify: bool, twilio: bool, hubtiger: bool, shopNumber }
+function appShell({ title, active, csrfToken, staffName, staff, connections, body, bodyClass = "" }) {
+  const options = staff
+    .map(
+      (s) =>
+        `<option value="${escapeHtml(s.name)}"${s.name === staffName ? " selected" : ""}>${escapeHtml(s.name)}</option>`,
+    )
+    .join("");
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>${escapeHtml(title)} - Smith Creek Texts</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="${escapeHtml(csrfToken)}">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="${FONTS}" rel="stylesheet">
+<link href="/static/app.css" rel="stylesheet">
+</head>
+<body class="${escapeHtml(bodyClass)}">
+<div class="app">
+<nav class="sidebar" aria-label="Main menu">
+  <div class="brand">
+    <div class="brand-name">Smith Creek Cycle</div>
+    <div class="brand-texts">Texts</div>
+  </div>
+  <div class="nav">
+    ${navLink({ href: "/inbox", label: "Inbox", active: active === "inbox", badge: "inbox" })}
+    ${navLink({ href: "/workshop", label: "Workshop", active: active === "workshop" })}
+    ${navLink({ href: "/automations", label: "Automatic texts", active: active === "automations" })}
+    ${navLink({ href: "/payments", label: "Deposits & payments", active: active === "payments" })}
+    ${navLink({ href: "/settings", label: "Settings", active: active === "settings" })}
+  </div>
+  <div class="connected">
+    <div class="connected-title">Connected</div>
+    ${statusRow("Shopify", connections.shopify ? "Live" : "Not set up", connections.shopify ? "ok" : "off")}
+    ${statusRow("Texting", connections.twilio ? "Live" : "Not set up", connections.twilio ? "ok" : "off")}
+    ${statusRow("Hubtiger", connections.hubtiger ? "Replies relayed" : "Not connected", connections.hubtiger ? "partial" : "off")}
+    ${statusRow("Shop number", connections.shopNumber || "Not set", "plain")}
+  </div>
+  <div class="me">
+    <label for="me-select">Signed in as</label>
+    <select id="me-select" aria-label="Signed in as">${options}</select>
+    <form method="POST" action="/logout"><input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}"><button type="submit" class="link-button">Log out</button></form>
+  </div>
+</nav>
+<main class="main">
+${body}
+</main>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>`;
+}
+
+// Three panes: conversation list, conversation, customer. All filled in by
+// /static/inbox.js.
+function inboxPage(shell) {
+  return appShell({
+    ...shell,
+    title: "Inbox",
+    active: "inbox",
+    bodyClass: "page-inbox",
+    body: `<div class="inbox" id="inbox" data-shop-admin="">
+<section class="list-pane" aria-label="Conversations">
+  <div class="list-head">
+    <h1>Inbox</h1>
+    <button type="button" class="btn btn-orange" id="new-text">New text</button>
+  </div>
+  <input type="search" id="search" class="search" placeholder="Find a customer or number" autocomplete="off">
+  <div class="filters" role="tablist">
+    <button type="button" class="filter active" data-filter="all">All</button>
+    <button type="button" class="filter" data-filter="needs_reply">Needs reply <span data-count="needsReply"></span></button>
+    <button type="button" class="filter" data-filter="unread">Unread <span data-count="unread"></span></button>
+    <button type="button" class="filter" data-filter="mine">Mine <span data-count="mine"></span></button>
+  </div>
+  <div class="list" id="list"><p class="muted pad">Loading conversations...</p></div>
+</section>
+<section class="thread-pane" id="thread-pane" aria-label="Conversation">
+  <div class="empty-state"><div class="marker">Pick a conversation</div><p class="muted">or start a new text.</p></div>
+</section>
+<aside class="side-pane" id="side-pane" aria-label="Customer"></aside>
+</div>
+<script src="/static/inbox.js"></script>`,
+  });
+}
+
+function infoPage(shell, { title, active, heading, lead, sections }) {
+  return appShell({
+    ...shell,
+    title,
+    active,
+    body: `<div class="page">
+<h1>${escapeHtml(heading)}</h1>
+<p class="lead">${escapeHtml(lead)}</p>
+${sections
+  .map(
+    (s) => `<section class="card">
+<h2>${escapeHtml(s.title)}${s.tag ? ` <span class="tag tag-${escapeHtml(s.tagTone || "off")}">${escapeHtml(s.tag)}</span>` : ""}</h2>
+${s.items.map((i) => `<p>${escapeHtml(i)}</p>`).join("")}
+</section>`,
+  )
+  .join("")}
+</div>`,
+  });
+}
+
+function workshopPage(shell) {
+  return infoPage(shell, {
+    title: "Workshop",
+    active: "workshop",
+    heading: "Workshop",
+    lead: "The workshop board shows every Hubtiger job with where its texts stand. It needs Hubtiger to share job data with this app, which it doesn't yet.",
+    sections: [
+      {
+        title: "What works today",
+        tag: "Live",
+        tagTone: "ok",
+        items: [
+          "Every text a customer sends to the shop number lands in the Inbox here and is passed on to Hubtiger, so job cards stay up to date.",
+          "From any conversation you can text a pay link, a photo, or a note, and see the customer's Shopify history beside it.",
+        ],
+      },
+      {
+        title: "What needs Hubtiger",
+        tag: "Waiting on Hubtiger",
+        tagTone: "off",
+        items: [
+          "The board of jobs by stage (booked in, in the stand, waiting on customer, waiting on parts, ready for pickup).",
+          '"Mark ready + text" moving a job in Hubtiger, and a customer\'s YES approving the quote inside Hubtiger.',
+          "Hubtiger has no public API. It works with texting partners (Podium, Ikeono), so ask them for partner API or webhook access for Smith Creek Texts. Once they say yes, this board can be built on what they provide.",
+        ],
+      },
+    ],
+  });
+}
+
+function automationsPage(shell) {
+  return infoPage(shell, {
+    title: "Automatic texts",
+    active: "automations",
+    heading: "Automatic texts",
+    lead: "Texts that send themselves when something happens in Hubtiger or Shopify. None are switched on yet.",
+    sections: [
+      {
+        title: "From Hubtiger",
+        tag: "Hubtiger sends these itself",
+        tagTone: "partial",
+        items: [
+          "Booking confirmed, checked in, quote ready, waiting on a part, ready for pickup: Hubtiger's own automatic texts keep working as they do now. Their replies arrive in this Inbox.",
+          "Writing them here in your own words, with the YES-to-approve flow, needs Hubtiger access (see Workshop).",
+        ],
+      },
+      {
+        title: "From Shopify",
+        tag: "Not built yet",
+        tagTone: "off",
+        items: [
+          "Order ready for pickup, special order arrived, back in stock, pay link not paid after 2 days, and the after-hours reply can all run from Shopify and this app. They are the next thing to build.",
+        ],
+      },
+    ],
+  });
+}
+
+function settingsPage(shell, { savedReplies, staff, routing, notice }) {
+  const NOTICES = {
+    reply_added: "Saved reply added.",
+    reply_deleted: "Saved reply removed.",
+    staff_added: "Team member added.",
+    staff_removed: "Team member removed.",
+    routed: "Incoming texts now come to this app (and are still passed on to Hubtiger).",
+    route_shared:
+      "The shop number shares a Twilio Messaging Service with other numbers, so it wasn't changed automatically. Set the service's incoming address in Twilio instead.",
+    route_failed: "Couldn't change the shop number's settings at Twilio. Nothing was changed.",
+    invalid: "That didn't look right. Check it and try again.",
+  };
+  const message = notice && Object.prototype.hasOwnProperty.call(NOTICES, notice) ? NOTICES[notice] : null;
+  const csrf = `<input type="hidden" name="_csrf" value="${escapeHtml(shell.csrfToken)}">`;
+
+  let routingHtml;
+  if (!routing) {
+    routingHtml = `<p class="muted">Couldn't read the shop number's settings from Twilio right now.</p>`;
+  } else if (!routing.found) {
+    routingHtml = `<p class="warn">The shop number in this app's settings wasn't found on the Twilio account.</p>`;
+  } else if (routing.pointsHere) {
+    routingHtml = `<p><span class="tag tag-ok">Working</span> Incoming texts come to this app, which passes each one on to Hubtiger.</p>`;
+  } else {
+    routingHtml = `<p class="warn">Incoming texts currently go to: <code>${escapeHtml(routing.effectiveUrl || "nowhere")}</code>. Until they come here, customers' replies won't show in the Inbox.</p>
+<form method="POST" action="/settings/route-inbound">${csrf}<button type="submit" class="btn btn-orange">Send incoming texts to this app</button></form>
+<p class="muted">Each text is still passed on to Hubtiger after it arrives here.</p>`;
+  }
+
+  return appShell({
+    ...shell,
+    title: "Settings",
+    active: "settings",
+    body: `<div class="page">
+<h1>Settings</h1>
+${message ? `<p class="notice">${escapeHtml(message)}</p>` : ""}
+<section class="card">
+<h2>Incoming texts</h2>
+${routingHtml}
+</section>
+<section class="card">
+<h2>Saved replies</h2>
+<p class="muted">One tap inserts these into a reply. Use [first name] where the customer's first name should go.</p>
+<ul class="plain">
+${
+  savedReplies
+    .map(
+      (r) => `<li><strong>${escapeHtml(r.title)}</strong><br><span>${escapeHtml(r.body)}</span>
+<form method="POST" action="/settings/saved-replies/delete" class="inline">${csrf}<input type="hidden" name="id" value="${escapeHtml(r.id)}"><button type="submit" class="link-button">Remove</button></form></li>`,
+    )
+    .join("") || `<li class="muted">None yet.</li>`
+}
+</ul>
+<form method="POST" action="/settings/saved-replies" class="stack">
+${csrf}
+<input type="text" name="title" maxlength="60" placeholder="Name, e.g. Ready for pickup" required>
+<textarea name="body" maxlength="1000" rows="3" placeholder="Hi [first name], your bike is ready for pickup at Smith Creek Cycle." required></textarea>
+<button type="submit" class="btn">Add saved reply</button>
+</form>
+</section>
+<section class="card">
+<h2>Team</h2>
+<p class="muted">Names you can send as. Customers see the text; the name shows to the team beside each message.</p>
+<ul class="plain">
+${staff
+  .map(
+    (s) =>
+      `<li>${escapeHtml(s.name)}${
+        staff.length > 1
+          ? ` <form method="POST" action="/settings/staff/delete" class="inline">${csrf}<input type="hidden" name="id" value="${escapeHtml(s.id)}"><button type="submit" class="link-button">Remove</button></form>`
+          : ""
+      }</li>`,
+  )
+  .join("")}
+</ul>
+<form method="POST" action="/settings/staff" class="row">
+${csrf}
+<input type="text" name="name" maxlength="40" placeholder="Name" required>
+<button type="submit" class="btn">Add</button>
+</form>
+</section>
+</div>`,
+  });
+}
+
+module.exports = { appShell, inboxPage, workshopPage, automationsPage, settingsPage };

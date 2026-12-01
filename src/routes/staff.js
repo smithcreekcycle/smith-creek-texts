@@ -10,7 +10,6 @@ const asyncHandler = require("./asyncHandler");
 const auth = require("../auth");
 const security = require("../security");
 const views = require("../views");
-const needsReply = require("../needsReply");
 const { getAccessToken } = require("../shopify");
 const { sendPaymentLinkSchema, depositActionSchema, validate } = require("../validation");
 
@@ -48,10 +47,6 @@ function noticeFor(result) {
 function createStaffRouter({ db, deposits, storeCredit }) {
   const router = express.Router();
 
-  router.get("/", staffOnly, (req, res) => {
-    res.type("html").send(views.homePage({ csrfToken: security.csrfToken(req) }));
-  });
-
   // Manual check that the Shopify client-credentials grant works.
   router.get(
     "/health/shopify",
@@ -64,31 +59,6 @@ function createStaffRouter({ db, deposits, storeCredit }) {
         console.error("Shopify health check failed", err.message);
         res.status(500).json({ ok: false, error: "Shopify token request failed - see the server logs." });
       }
-    }),
-  );
-
-  // Who still needs a reply, across SMS and voicemail.
-  router.get(
-    "/inbox/needs-reply",
-    staffOnly,
-    asyncHandler(async (req, res) => {
-      const items = await needsReply.getAllNeedingReply();
-      res.type("html").send(views.needsReplyPage({ items, csrfToken: security.csrfToken(req) }));
-    }),
-  );
-
-  router.post(
-    "/inbox/needs-reply/resolve",
-    staffOnly,
-    security.verifyCsrf,
-    asyncHandler(async (req, res) => {
-      const number = req.body && typeof req.body.number === "string" ? req.body.number : "";
-      try {
-        if (number) await db.markResolved(number);
-      } catch (err) {
-        console.error("Failed to mark resolved", err.message);
-      }
-      res.redirect("/inbox/needs-reply");
     }),
   );
 

@@ -18,9 +18,9 @@ const twilio = require("twilio");
 // override frameguard to be explicit, since this app is never meant to be
 // embedded in an iframe anywhere.
 function securityHeaders() {
-    return helmet({
-          frameguard: { action: "deny" },
-    });
+  return helmet({
+    frameguard: { action: "deny" },
+  });
 }
 
 // ---- Rate limiting ----------------------------------------------------------
@@ -34,33 +34,33 @@ function securityHeaders() {
 // A handful of login attempts per IP every 15 minutes is generous for a
 // legitimate user (who needs at most one) and annoying for a script.
 const loginRequestLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 10,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: "Too many login attempts from this address. Try again in a few minutes.",
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: "Too many login attempts from this address. Try again in a few minutes.",
 });
 
 // Verifying a token is naturally rarer than requesting one, but allow a bit
 // more headroom since email prefetching/scanning by some mail clients can
 // generate an extra hit or two on the same link.
 const loginVerifyLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 30,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: "Too many attempts. Try again in a few minutes.",
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: "Too many attempts. Try again in a few minutes.",
 });
 
 // Staff-only routes still get a light limiter - nobody on the team should
 // ever hit this ceiling, but it stops a stuck browser tab or buggy script
 // from hammering Stripe/Twilio/Shopify on our behalf.
 const staffActionLimiter = rateLimit({
-    windowMs: 60 * 1000,
-    max: 30,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: "Too many requests. Please slow down.",
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: "Too many requests. Please slow down.",
 });
 
 // A generous backstop for every other route (including the Twilio/Stripe
@@ -68,10 +68,10 @@ const staffActionLimiter = rateLimit({
 // below). This is about surviving a flood, not distinguishing good traffic
 // from bad.
 const globalLimiter = rateLimit({
-    windowMs: 60 * 1000,
-    max: 300,
-    standardHeaders: true,
-    legacyHeaders: false,
+  windowMs: 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
 });
 
 // ---- Twilio webhook signature verification ---------------------------------
@@ -84,27 +84,27 @@ const globalLimiter = rateLimit({
 // urlencoded already parsed req.body by the time this runs, which is fine -
 // validateRequest wants the parsed params, not the raw bytes.
 function requireTwilioSignature(req, res, next) {
-    const authToken = process.env.TWILIO_AUTH_TOKEN;
-    if (!authToken) {
-          // Fail closed: an unconfigured auth token means we cannot verify
-      // anything, so treat every request as untrusted rather than accepting
-      // it by default.
-      console.error("TWILIO_AUTH_TOKEN is not set; rejecting webhook request for safety", {
-              path: req.path,
-      });
-          return res.sendStatus(403);
-    }
+  const authToken = process.env.TWILIO_AUTH_TOKEN;
+  if (!authToken) {
+    // Fail closed: an unconfigured auth token means we cannot verify
+    // anything, so treat every request as untrusted rather than accepting
+    // it by default.
+    console.error("TWILIO_AUTH_TOKEN is not set; rejecting webhook request for safety", {
+      path: req.path,
+    });
+    return res.sendStatus(403);
+  }
 
   const signature = req.headers["x-twilio-signature"];
-    const url = `${req.protocol}://${req.get("host")}${req.originalUrl}`;
-    const valid = signature && twilio.validateRequest(authToken, signature, url, req.body || {});
+  const url = `${req.protocol}://${req.get("host")}${req.originalUrl}`;
+  const valid = signature && twilio.validateRequest(authToken, signature, url, req.body || {});
 
   if (!valid) {
-        console.warn("Rejected a webhook request with a missing or invalid Twilio signature", {
-                path: req.path,
-                ip: req.ip,
-        });
-        return res.sendStatus(403);
+    console.warn("Rejected a webhook request with a missing or invalid Twilio signature", {
+      path: req.path,
+      ip: req.ip,
+    });
+    return res.sendStatus(403);
   }
 
   next();
@@ -127,44 +127,47 @@ function requireTwilioSignature(req, res, next) {
 // out - mildly annoying, not a security issue - so this focuses on the
 // routes that actually move money or change stored data.
 function csrfToken(req) {
-    if (!req.session.csrfToken) {
-          req.session.csrfToken = crypto.randomBytes(32).toString("hex");
-    }
-    return req.session.csrfToken;
+  if (!req.session.csrfToken) {
+    req.session.csrfToken = crypto.randomBytes(32).toString("hex");
+  }
+  return req.session.csrfToken;
 }
 
 function verifyCsrf(req, res, next) {
-    const expected = req.session && req.session.csrfToken;
-    const provided = req.body && req.body._csrf;
-    const valid =
-          typeof expected === "string" &&
-          typeof provided === "string" &&
-          expected.length === provided.length &&
-          crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(provided));
+  const expected = req.session && req.session.csrfToken;
+  // Forms send the token as a field; the inbox's own requests send it as
+  // a header (and are JSON, which another site can't send without the
+  // browser asking this app's permission first).
+  const provided = (req.body && req.body._csrf) || (req.headers && req.headers["x-csrf-token"]);
+  const valid =
+    typeof expected === "string" &&
+    typeof provided === "string" &&
+    expected.length === provided.length &&
+    crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(provided));
 
-    if (!valid) {
-          console.warn("Rejected a request with a missing or invalid CSRF token", {
-                path: req.path,
-                ip: req.ip,
-          });
-          return res
-                .status(403)
-                .type("html")
-                .send(
-                      "<!doctype html><title>Forbidden</title><p>Your session may have expired, or this form was submitted from somewhere it shouldn't have been. Go back and try again.</p>"
-                );
-    }
+  if (!valid) {
+    console.warn("Rejected a request with a missing or invalid CSRF token", {
+      path: req.path,
+      ip: req.ip,
+    });
+    return res
+      .status(403)
+      .type("html")
+      .send(
+        "<!doctype html><title>Forbidden</title><p>Your session may have expired, or this form was submitted from somewhere it shouldn't have been. Go back and try again.</p>",
+      );
+  }
 
-    next();
+  next();
 }
 
 module.exports = {
-    securityHeaders,
-    loginRequestLimiter,
-    loginVerifyLimiter,
-    staffActionLimiter,
-    globalLimiter,
-    requireTwilioSignature,
-    csrfToken,
-    verifyCsrf,
+  securityHeaders,
+  loginRequestLimiter,
+  loginVerifyLimiter,
+  staffActionLimiter,
+  globalLimiter,
+  requireTwilioSignature,
+  csrfToken,
+  verifyCsrf,
 };

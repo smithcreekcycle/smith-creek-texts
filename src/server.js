@@ -33,6 +33,11 @@ const { createDepositService } = require("./deposits");
 const { createStoreCreditService } = require("./storeCredit");
 const createPaymentWebhookRouter = require("./routes/paymentWebhooks");
 const createShopifyWebhookRouter = require("./routes/shopifyWebhooks");
+const createInboxRouter = require("./routes/inbox");
+const twilioMessages = require("./twilioMessages");
+const shopifyCustomers = require("./shopifyCustomers");
+const { createInbox } = require("./inbox");
+const path = require("path");
 const createTwilioWebhookRouter = require("./routes/twilioWebhooks");
 const createLoginRouter = require("./routes/login");
 const createStaffRouter = require("./routes/staff");
@@ -88,10 +93,19 @@ function shopifyConfigured() {
 function createServices() {
   const storeCredit = createStoreCreditService({ db, shopifyOrders, shopifyStoreCredit });
   const deposits = createDepositService({ db, payments: helcimPayments, shopifyOrders, storeCredit, sms });
-  return { storeCredit, deposits };
+  const twilioClient = twilioMessages.getClient();
+  const inbox = createInbox({
+    db,
+    twilioMessages,
+    client: twilioClient,
+    customers: shopifyCustomers,
+    deposits,
+    baseUrl: auth.getAppBaseUrl(),
+  });
+  return { storeCredit, deposits, inbox, twilioClient };
 }
 
-function buildApp({ deposits, storeCredit } = createServices()) {
+function buildApp({ deposits, storeCredit, inbox, twilioClient } = createServices()) {
   const app = express();
 
   // Render sits in front of this app as a reverse proxy. Trusting it lets
@@ -119,7 +133,10 @@ function buildApp({ deposits, storeCredit } = createServices()) {
   app.use(express.json({ limit: "100kb" }));
 
   // 3. Twilio webhooks: machine-to-machine, never need a session.
-  app.use(createTwilioWebhookRouter({ db }));
+  app.use(createTwilioWebhookRouter({ db, inbox }));
+
+  // The inbox's script and styles. Static, public, no secrets.
+  app.use("/static", express.static(path.join(__dirname, "..", "public"), { maxAge: "1h", index: false }));
 
   // 4. Customer-facing pages: no login, no geo-restriction. These were the
   //    redirect targets for Stripe Checkout and are unused while Stripe is
@@ -162,6 +179,7 @@ function buildApp({ deposits, storeCredit } = createServices()) {
     }),
   );
   app.use(createLoginRouter());
+  app.use(createInboxRouter({ db, inbox, twilioMessages, client: twilioClient }));
   app.use(createStaffRouter({ db, deposits, storeCredit }));
 
   // 6. Catch-alls, after every real route.
@@ -196,7 +214,19 @@ function buildApp({ deposits, storeCredit } = createServices()) {
 // subscriptions exist, then look for recent deposit orders that haven't been
 // dealt with. Runs once at boot and then on a timer. Never throws - a
 // Shopify outage must not take the texting inbox down with it.
-function startBackgroundTasks({ storeCredit }) {
+function startBackgroundTasks({ storeCredit, inbox }) {
+  // Texts scheduled for later. Checked every 30 seconds while the app is
+  // awake (see SECURITY.md about the free plan sleeping).
+  if (inbox) {
+    setInterval(() => {
+      inbox
+        .runScheduled()
+        .then((r) => {
+          if (r.sent || r.failed) console.log("[background] scheduled texts", r);
+        })
+        .catch((err) => console.error("[background] scheduled texts failed", err.message));
+    }, 30_000).unref();
+  }
   if (!shopifyConfigured()) return Promise.resolve();
   let running = false;
   async function run() {

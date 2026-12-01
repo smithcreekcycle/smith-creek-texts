@@ -139,6 +139,39 @@ permissions "Manage store credit" and "Redeem store credit", and the till
 count, are the controls. Keep the Customer Deposit item off the Online
 Store sales channel.
 
+## The inbox
+
+- **Message text is not copied into the database.** Conversations are read
+  live from Twilio each time. What the app does store: which staff name sent
+  each message (by message id), team notes, the text of messages scheduled
+  to send later, saved replies, SMS consent records, and photos staff attach
+  (for 7 days, so Twilio can fetch them).
+- **Sending rules are enforced on the server**, not only in the page: no
+  text to a number that replied STOP (or that Twilio reports as
+  unsubscribed), and no text to a number without consent on file unless
+  staff record consent in the same request; the confirmation text goes
+  first. A Shopify customer note saying consent is NO blocks sending.
+- **The inbox API** (`/api/inbox/*`) needs a logged-in session like every
+  staff page, and every change needs the CSRF token in an `x-csrf-token`
+  header. Bodies are checked for type and length; phone numbers must parse.
+  Reads are limited to 400 a minute and changes to 60.
+- **The page never inserts customer text as HTML.** `public/inbox.js` builds
+  the screen with `textContent` only, and the CSP allows no inline script.
+- **Customer photos and voicemails** are fetched by the server with the
+  Twilio credentials and passed through, so those credentials and Twilio's
+  media addresses never reach the browser. Ids are checked against Twilio's
+  formats, the message must belong to the shop number, only images are
+  passed through, and recordings are fetched only from this account's
+  Twilio recordings address.
+- **`/m/<token>` is the one public address the inbox adds.** Twilio has to
+  fetch an attached photo without logging in. The token is 64 random hex
+  characters, each photo expires after 7 days, uploads are checked by their
+  actual bytes (JPEG, PNG or GIF only, 4.5 MB max), and the response is
+  served with `default-src 'none'` and `nosniff`.
+- **Send later** claims due texts with a row lock, so two copies of the app
+  can't send the same one twice. A text more than 30 minutes late (the free
+  Render instance was asleep) is marked missed rather than sent late.
+
 ## Input and output handling
 
 - All SQL is parameterized (`pg`'s `$1`/`$2` placeholders) - user input is
@@ -193,9 +226,13 @@ pages shown to staff carry a short reason, never an upstream response body.
   (`rejectUnauthorized: false` in `src/db.js`).
 - **No lockfile.** `package-lock.json` isn't committed, so each deploy can
   pick up newer dependency versions than the last one ran with.
-- **Voicemail recordings** are linked by their Twilio URL; unless HTTP auth
-  is enabled for media in the Twilio console, anyone holding that URL can
-  play the recording.
+- **Voicemail recordings and customer photos** are played through the app,
+  but Twilio itself still serves them to anyone holding the Twilio address
+  unless HTTP auth for media is turned on in the Twilio console. Turning it
+  on doesn't affect the app, which already authenticates.
+- **Free Render instance sleeps.** Texts scheduled for while it sleeps are
+  marked missed, and incoming texts wait for it to wake (Twilio retries).
+  The paid instance avoids both.
 - **Backups**: confirm the Render Postgres plan includes backups - the free
   tier does not, and free databases expire.
 - **Monitoring**: there's no error alerting yet; problems surface only in
