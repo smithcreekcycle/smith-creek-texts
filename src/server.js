@@ -61,15 +61,18 @@ function assertRequiredEnv() {
       `Missing required environment variable(s): ${missing.join(", ")}. The app cannot start without them.`,
     );
   }
+  // Throws in production if APP_SECRET is missing or too short to trust.
+  auth.getSessionSecret();
 }
 
 // Things that won't stop the app from starting but will bite later. Said
 // once, loudly, at boot - names only, never values.
 function warnAboutConfig() {
   if (!process.env.APP_SECRET) {
-    console.warn(
-      "APP_SECRET is not set: using a random session secret, so everyone is logged out every time the app restarts.",
-    );
+    console.warn("APP_SECRET is not set: using a random session secret (development only).");
+  }
+  if (!process.env.DATABASE_CA_CERT && process.env.DATABASE_SSL !== "disable") {
+    console.log("Postgres: TLS on, certificate not pinned (set DATABASE_CA_CERT to verify it).");
   }
   const paymentVars = ["HELCIM_API_TOKEN", "HELCIM_SUBDOMAIN", "HELCIM_WEBHOOK_VERIFIER_TOKEN"];
   const missingPayment = paymentVars.filter((key) => !process.env[key]);
@@ -174,15 +177,25 @@ function buildApp({ deposits, storeCredit, inbox, twilioClient } = createService
       secret: auth.getSessionSecret(),
       resave: false,
       saveUninitialized: false,
-      name: "sct.sid",
+      // Activity never extends a session; auth.requireAuth enforces 5 days
+      // from login on the server whatever the cookie says.
+      rolling: false,
+      // "__Host-" makes the browser refuse the cookie unless it is Secure,
+      // set by this exact host, with no Domain and Path=/ - so no other site
+      // or subdomain can plant or overwrite it.
+      name: "__Host-sct",
       cookie: {
         maxAge: auth.SESSION_MAX_AGE_MS,
         httpOnly: true,
         secure: true,
         sameSite: "lax",
+        path: "/",
       },
     }),
   );
+  // Everything from here on is for logged-in staff (or the login pages):
+  // never cached by a browser or proxy.
+  app.use(security.noStore);
   app.use(createLoginRouter());
   app.use(createInboxRouter({ db, inbox, twilioMessages, client: twilioClient }));
   app.use(createStaffRouter({ db, deposits, storeCredit, twilioMessages }));

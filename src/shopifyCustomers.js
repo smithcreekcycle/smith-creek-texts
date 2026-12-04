@@ -5,10 +5,11 @@
 const { adminGraphQL } = require("./shopify");
 const { normalizePhone } = require("./phone");
 const { parseMoneyToCents } = require("./money");
+const { boundedCache } = require("./boundedCache");
 
 // Names change rarely; the list asks for them every few seconds.
 const NAME_CACHE_MS = 10 * 60 * 1000;
-const nameCache = new Map(); // phone -> { at, value }
+const nameCache = boundedCache(2000); // phone -> { at, value }
 
 // The staff process records consent as a note on the customer:
 //   "SMS consent: YES, 2026-11-26, in store, Brian"
@@ -47,7 +48,7 @@ async function namesForPhones(phones) {
   }
   for (let i = 0; i < wanted.length; i += 25) {
     const chunk = wanted.slice(i, i + 25);
-    let nodes = [];
+    let nodes;
     try {
       const data = await adminGraphQL(
         `query InboxNames($q: String!) {

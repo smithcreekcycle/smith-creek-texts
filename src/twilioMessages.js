@@ -13,6 +13,49 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const MESSAGE_SID = /^(SM|MM)[0-9a-f]{32}$/;
 const MEDIA_SID = /^ME[0-9a-f]{32}$/;
 
+// The most this app will pull into memory from Twilio for one file. MMS
+// pictures are at most 5 MB; a 2-minute voicemail is well under this.
+const MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024;
+
+// A recording address exactly as Twilio sends it for this account (with the
+// ".mp3" this app adds), and nothing else: no "..", no query, no other path.
+function recordingUrlPattern(accountSid) {
+  return new RegExp(`^https://api\\.twilio\\.com/2010-04-01/Accounts/${accountSid}/Recordings/RE[0-9a-f]{32}\\.mp3$`);
+}
+const ACCOUNT_SID = /^AC[0-9a-f]{32}$/;
+
+const SHOWN_AUDIO_TYPES = new Set(["audio/mpeg", "audio/mp3"]);
+
+// Reads a fetch response body, refusing anything over `maxBytes` whether or
+// not the server announced its size up front.
+async function readCapped(res, maxBytes = MAX_DOWNLOAD_BYTES) {
+  const announced = Number(res.headers.get("content-length"));
+  if (Number.isFinite(announced) && announced > maxBytes) return null;
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const whole = Buffer.from(await res.arrayBuffer());
+    return whole.length > maxBytes ? null : whole;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks, total);
+}
+
+function basicAuth() {
+  const sid = process.env.TWILIO_ACCOUNT_SID;
+  return `Basic ${Buffer.from(`${sid}:${process.env.TWILIO_AUTH_TOKEN}`).toString("base64")}`;
+}
+
 // Only pictures are shown in the inbox, and only these kinds (what phones
 // actually send). Anything else is listed as an attachment, not displayed.
 const SHOWN_MEDIA_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp", "image/heic"]);
@@ -97,14 +140,13 @@ async function fetchMedia(client, messageSid, mediaSid) {
   if (message.to !== ourNumber && message.from !== ourNumber) return null;
 
   const sid = process.env.TWILIO_ACCOUNT_SID;
+  if (!ACCOUNT_SID.test(String(sid || ""))) return null;
   const res = await fetch(
-    `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages/${messageSid}/Media/${mediaSid}`,
+    `https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages/${messageSid}/Media/${mediaSid}`,
     {
-      headers: {
-        Authorization: `Basic ${Buffer.from(`${sid}:${process.env.TWILIO_AUTH_TOKEN}`).toString("base64")}`,
-      },
-      // Twilio answers with a redirect to short-lived storage; Node drops
-      // the Authorization header when it follows a redirect to another host.
+      headers: { Authorization: basicAuth() },
+      // Twilio answers with a redirect to short-lived storage; Node drops the
+      // Authorization header when it follows a redirect to another host.
       redirect: "follow",
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     },
@@ -112,25 +154,32 @@ async function fetchMedia(client, messageSid, mediaSid) {
   if (!res.ok) return null;
   const contentType = String(res.headers.get("content-type") || "")
     .split(";")[0]
+    .trim()
     .toLowerCase();
   if (!SHOWN_MEDIA_TYPES.has(contentType)) return null;
-  return { contentType, body: Buffer.from(await res.arrayBuffer()) };
+  const body = await readCapped(res);
+  return body ? { contentType, body } : null;
 }
 
-// A voicemail recording, fetched with the account's credentials.
+// A voicemail recording, fetched with the account's credentials. Only ever
+// one of this account's own recording addresses (see recordingUrlPattern).
 async function fetchRecording(recordingUrl) {
   const sid = process.env.TWILIO_ACCOUNT_SID;
-  // Only ever Twilio's own recording addresses for this account.
-  const prefix = `https://api.twilio.com/2010-04-01/Accounts/${sid}/Recordings/`;
-  if (!sid || typeof recordingUrl !== "string" || !recordingUrl.startsWith(prefix)) return null;
+  if (!ACCOUNT_SID.test(String(sid || "")) || typeof recordingUrl !== "string") return null;
+  if (!recordingUrlPattern(sid).test(recordingUrl)) return null;
   const res = await fetch(recordingUrl, {
-    headers: {
-      Authorization: `Basic ${Buffer.from(`${sid}:${process.env.TWILIO_AUTH_TOKEN}`).toString("base64")}`,
-    },
+    headers: { Authorization: basicAuth() },
+    redirect: "follow",
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!res.ok) return null;
-  return { contentType: "audio/mpeg", body: Buffer.from(await res.arrayBuffer()) };
+  const contentType = String(res.headers.get("content-type") || "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  if (!SHOWN_AUDIO_TYPES.has(contentType)) return null;
+  const body = await readCapped(res);
+  return body ? { contentType: "audio/mpeg", body } : null;
 }
 
 // Sends a text from the shop number. Resolves to the simplified message.
@@ -204,6 +253,10 @@ module.exports = {
   send,
   getInboundRouting,
   routeInboundHere,
+  readCapped,
+  recordingUrlPattern,
   MESSAGE_SID,
   MEDIA_SID,
+  ACCOUNT_SID,
+  MAX_DOWNLOAD_BYTES,
 };

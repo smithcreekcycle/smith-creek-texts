@@ -11,8 +11,7 @@ const { normalizePhone } = require("./phone");
 // Accepts the formats staff actually type and hands back E.164 (see phone.js).
 const phoneSchema = z
   .string({
-    required_error: "A phone number is required",
-    invalid_type_error: "Enter a single phone number",
+    error: (issue) => (issue.input === undefined ? "A phone number is required" : "Enter a single phone number"),
   })
   .trim()
   .min(1, "A phone number is required")
@@ -20,7 +19,7 @@ const phoneSchema = z
     const normalized = normalizePhone(value);
     if (!normalized) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         message: "Enter a phone number like 250-555-1234 (add + and the country code if it isn't Canadian/US)",
       });
       return z.NEVER;
@@ -31,7 +30,7 @@ const phoneSchema = z
 const sendPaymentLinkSchema = z.object({
   phone: phoneSchema,
   amount: z.coerce
-    .number({ invalid_type_error: "Enter an amount in dollars" })
+    .number({ error: "Enter an amount in dollars" })
     .min(0.5, "The minimum amount is $0.50")
     .max(10000, "For amounts over $10,000, take the payment another way and double-check it manually"),
   note: z
@@ -48,9 +47,7 @@ const sendPaymentLinkSchema = z.object({
 // order_id (a hidden field this app wrote) or order_name (typed by staff).
 const depositActionSchema = z
   .object({
-    action: z.enum(["recheck", "applied", "not_applied"], {
-      errorMap: () => ({ message: "Unknown action" }),
-    }),
+    action: z.enum(["recheck", "applied", "not_applied"], { error: "Unknown action" }),
     order_id: z
       .string()
       .regex(/^gid:\/\/shopify\/Order\/\d{1,20}$/, "Unknown order")

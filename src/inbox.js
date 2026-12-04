@@ -7,6 +7,7 @@
 
 const crypto = require("crypto");
 const { normalizePhone } = require("./phone");
+const { boundedCache } = require("./boundedCache");
 
 // Keywords carriers and Twilio treat as "stop texting me" / "start again".
 // Twilio enforces these itself (a send to an opted-out number fails with
@@ -111,9 +112,9 @@ function createInbox({
   now = () => new Date(),
 }) {
   let listCache = null; // { at, recent }
-  const threadCache = new Map(); // phone -> { at, messages }
-  const panelCache = new Map(); // phone -> { at, value }
-  const mediaCache = new Map(); // message sid -> media list (never changes)
+  const threadCache = boundedCache(); // phone -> { at, messages }
+  const panelCache = boundedCache(); // phone -> { at, value }
+  const mediaCache = boundedCache(2000); // message sid -> media list (never changes)
 
   const statusCallback = baseUrl ? `${baseUrl}/webhooks/twilio-status` : undefined;
 
@@ -407,7 +408,7 @@ function createInbox({
 
   // Sends whatever is due. Called on a timer; never throws.
   async function runScheduled() {
-    let due = [];
+    let due;
     try {
       due = await db.claimDueScheduledTexts({ lateMinutes: SCHEDULE_LATE_MINUTES });
     } catch (err) {

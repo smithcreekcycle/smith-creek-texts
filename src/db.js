@@ -4,10 +4,29 @@
 const { Pool } = require("pg");
 const crypto = require("crypto");
 
+// TLS to Postgres. Render's managed Postgres presents a certificate Node
+// can't verify against its built-in CAs, and the app reaches it over Render's
+// private network (the internal URL), so the default encrypts without
+// verifying the certificate. Set DATABASE_CA_CERT (the PEM text) to verify
+// it fully, or DATABASE_SSL=disable for a local database.
+function databaseSsl() {
+  const mode = String(process.env.DATABASE_SSL || "").toLowerCase();
+  if (mode === "disable") return false;
+  if (process.env.DATABASE_CA_CERT) {
+    return { ca: process.env.DATABASE_CA_CERT, rejectUnauthorized: true };
+  }
+  return { rejectUnauthorized: false };
+}
+
 const pool = process.env.DATABASE_URL
   ? new Pool({
       connectionString: process.env.DATABASE_URL,
-      ssl: { rejectUnauthorized: false },
+      ssl: databaseSsl(),
+      // Fail a request quickly rather than letting it hang if the database is gone.
+      connectionTimeoutMillis: 10_000,
+      // Nothing this app runs should take long; a runaway query is cut off.
+      statement_timeout: 15_000,
+      max: 10,
     })
   : null;
 
@@ -197,8 +216,8 @@ async function initSchema() {
       recorded_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )
   `);
-  // Single-use magic-link login tokens. Rows are cheap to accumulate; the
-  // table stays tiny, so old ones aren't pruned.
+  // Single-use magic-link login tokens (hashed; see hashToken). Expired rows
+  // are pruned whenever a new one is created.
   await pool.query(`
     CREATE TABLE IF NOT EXISTS login_tokens (
       token TEXT PRIMARY KEY,
@@ -805,6 +824,20 @@ async function createLoginToken(token, email, expiresAt) {
     email,
     expiresAt,
   ]);
+  // Housekeeping: a token is useless a day after it expired.
+  await pool.query(`DELETE FROM login_tokens WHERE expires_at < now() - interval '1 day'`);
+}
+
+// How many login emails went out recently, for the app-wide limit in auth.js.
+async function countRecentLoginTokens({ windowMinutes, cooldownSeconds }) {
+  if (!pool) return { inWindow: 0, inCooldown: false };
+  const { rows } = await pool.query(
+    `SELECT count(*) FILTER (WHERE created_at > now() - make_interval(mins => $1))::int AS in_window,
+            count(*) FILTER (WHERE created_at > now() - make_interval(secs => $2))::int AS in_cooldown
+     FROM login_tokens`,
+    [windowMinutes, cooldownSeconds],
+  );
+  return { inWindow: rows[0].in_window, inCooldown: rows[0].in_cooldown > 0 };
 }
 
 // Atomically marks a token used and returns its email, but only if it
@@ -876,5 +909,7 @@ module.exports = {
   recordConsent,
   getConsent,
   createLoginToken,
+  countRecentLoginTokens,
   consumeLoginToken,
+  databaseSsl,
 };

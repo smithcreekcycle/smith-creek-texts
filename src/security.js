@@ -11,16 +11,78 @@ const twilio = require("twilio");
 
 // ---- HTTP security headers -------------------------------------------------
 //
-// helmet's defaults already cover the important cases for a server-rendered
-// app with no third-party scripts: a same-origin Content-Security-Policy,
-// X-Content-Type-Options: nosniff, X-Frame-Options: SAMEORIGIN, and
-// Strict-Transport-Security (the app is HTTPS-only on Render). We only
-// override frameguard to be explicit, since this app is never meant to be
-// embedded in an iframe anywhere.
+// Spelled out rather than left to helmet's defaults, so a reviewer can see the
+// whole policy here and a helmet upgrade can't quietly change it.
+//
+//   scripts   only this app's own files (/static/*.js); no inline script, no eval
+//   styles    this app's stylesheet and Google Fonts' CSS; style="" attributes are
+//             allowed (the payment pages use them) but <style> blocks are not
+//   fonts     Google Fonts' font files
+//   images    this app (proxied Twilio media) and data: (the photo preview
+//             before upload); media (voicemails) only from this app
+//   framing   nobody may frame any page (clickjacking)
+//   forms     may only post back to this app
+const GOOGLE_FONTS_CSS = "https://fonts.googleapis.com";
+const GOOGLE_FONTS_FILES = "https://fonts.gstatic.com";
+
+const CONTENT_SECURITY_POLICY = {
+  useDefaults: false,
+  directives: {
+    defaultSrc: ["'self'"],
+    scriptSrc: ["'self'"],
+    scriptSrcAttr: ["'none'"],
+    styleSrc: ["'self'", GOOGLE_FONTS_CSS],
+    styleSrcElem: ["'self'", GOOGLE_FONTS_CSS],
+    styleSrcAttr: ["'unsafe-inline'"],
+    fontSrc: ["'self'", GOOGLE_FONTS_FILES],
+    imgSrc: ["'self'", "data:"],
+    mediaSrc: ["'self'"],
+    connectSrc: ["'self'"],
+    objectSrc: ["'none'"],
+    baseUri: ["'none'"],
+    formAction: ["'self'"],
+    frameAncestors: ["'none'"],
+    upgradeInsecureRequests: [],
+  },
+};
+
+// Browser features this app never uses, switched off so an injected script
+// (if one ever got in) couldn't use them either.
+const PERMISSIONS_POLICY = [
+  "accelerometer=()",
+  "camera=()",
+  "display-capture=()",
+  "geolocation=()",
+  "gyroscope=()",
+  "microphone=()",
+  "payment=()",
+  "usb=()",
+  "interest-cohort=()",
+].join(", ");
+
 function securityHeaders() {
-  return helmet({
+  const base = helmet({
+    contentSecurityPolicy: CONTENT_SECURITY_POLICY,
     frameguard: { action: "deny" },
+    // One year, the value HSTS preload lists expect. Render serves only HTTPS.
+    strictTransportSecurity: { maxAge: 31536000, includeSubDomains: true },
+    referrerPolicy: { policy: "no-referrer" },
+    crossOriginOpenerPolicy: { policy: "same-origin" },
+    crossOriginResourcePolicy: { policy: "same-origin" },
   });
+  return function headers(req, res, next) {
+    res.setHeader("Permissions-Policy", PERMISSIONS_POLICY);
+    base(req, res, next);
+  };
+}
+
+// Pages and API answers for logged-in staff carry customer names, numbers and
+// messages. No browser or proxy cache may keep a copy. Routes that set their
+// own Cache-Control afterwards (proxied photos, the public photo URL) win.
+function noStore(_req, res, next) {
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Pragma", "no-cache");
+  next();
 }
 
 // ---- Rate limiting ----------------------------------------------------------
@@ -163,6 +225,9 @@ function verifyCsrf(req, res, next) {
 
 module.exports = {
   securityHeaders,
+  noStore,
+  CONTENT_SECURITY_POLICY,
+  PERMISSIONS_POLICY,
   loginRequestLimiter,
   loginVerifyLimiter,
   staffActionLimiter,

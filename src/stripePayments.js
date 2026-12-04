@@ -16,30 +16,30 @@ async function createDepositCheckout({ phone, amountCents, note }) {
     throw new Error("Stripe is not configured (STRIPE_SECRET_KEY missing)");
   }
 
-const productName = note ? `Deposit - ${note}` : "Deposit";
+  const productName = note ? `Deposit - ${note}` : "Deposit";
 
-const session = await stripe.checkout.sessions.create({
-  mode: "payment",
-  payment_method_types: ["card"],
-  line_items: [
-    {
-      price_data: {
-        currency: "cad",
-        product_data: { name: productName },
-        unit_amount: amountCents,
+  const session = await stripe.checkout.sessions.create({
+    mode: "payment",
+    payment_method_types: ["card"],
+    line_items: [
+      {
+        price_data: {
+          currency: "cad",
+          product_data: { name: productName },
+          unit_amount: amountCents,
+        },
+        quantity: 1,
       },
-      quantity: 1,
-    },
     ],
-  metadata: {
-    phone: phone || "",
-    note: note || "",
-  },
-  success_url: `${APP_BASE_URL}/payments/success`,
-  cancel_url: `${APP_BASE_URL}/payments/cancelled`,
-});
+    metadata: {
+      phone: phone || "",
+      note: note || "",
+    },
+    success_url: `${APP_BASE_URL}/payments/success`,
+    cancel_url: `${APP_BASE_URL}/payments/cancelled`,
+  });
 
-return session;
+  return session;
 }
 
 module.exports = { getClient, createDepositCheckout };

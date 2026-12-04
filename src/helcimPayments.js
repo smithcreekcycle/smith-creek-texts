@@ -123,7 +123,7 @@ async function apiRequest(method, path, body) {
     throw new PaymentProviderError("Couldn't reach the payment processor. Try again in a moment.");
   }
 
-  let json = null;
+  let json;
   try {
     json = text ? JSON.parse(text) : null;
   } catch (err) {
