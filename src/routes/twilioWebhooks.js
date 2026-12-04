@@ -7,6 +7,11 @@ const twilio = require("twilio");
 const asyncHandler = require("./asyncHandler");
 const security = require("../security");
 const { maskPhone } = require("../phone");
+const twilioMessages = require("../twilioMessages");
+
+const CALL_SID = /^CA[0-9a-f]{32}$/;
+// E.164, or the few non-numeric caller IDs Twilio uses ("anonymous", etc.).
+const PHONE = /^(\+[1-9][0-9]{6,14}|[A-Za-z]{1,20})$/;
 
 // Twilio gives up on a webhook after 15 seconds. Hubtiger gets less than
 // that, so a slow relay can never cost us the reply to Twilio.
@@ -23,7 +28,7 @@ function createTwilioWebhookRouter({ db, inbox = null }) {
     asyncHandler(async (req, res) => {
       const { From, MessageSid } = req.body || {};
       // The message text itself stays out of the logs.
-      console.log("Incoming SMS", { from: maskPhone(From), MessageSid });
+      console.log("Incoming SMS", { from: maskPhone(From), MessageSid: String(MessageSid || "").slice(0, 40) });
       // The inbox reads conversations live from Twilio; tell it to look again.
       if (inbox) inbox.invalidate(From);
 
@@ -82,16 +87,31 @@ function createTwilioWebhookRouter({ db, inbox = null }) {
     verified,
     asyncHandler(async (req, res) => {
       const { CallSid, From, To, RecordingUrl, RecordingDuration } = req.body || {};
-      try {
-        await db.logVoicemail({
-          callSid: CallSid,
-          from: From,
-          to: To,
-          recordingUrl: RecordingUrl ? `${RecordingUrl}.mp3` : null,
-          durationSeconds: RecordingDuration ? parseInt(RecordingDuration, 10) : null,
-        });
-      } catch (err) {
-        console.error("Failed to log voicemail", err.message);
+      // The request is signed by Twilio, but every field is still checked for
+      // shape before it's stored: belt and braces.
+      const recordingUrl = typeof RecordingUrl === "string" ? `${RecordingUrl}.mp3` : null;
+      const accountSid = process.env.TWILIO_ACCOUNT_SID || "";
+      const duration = parseInt(RecordingDuration, 10);
+      const record = {
+        callSid: CALL_SID.test(String(CallSid)) ? CallSid : null,
+        from: PHONE.test(String(From)) ? From : null,
+        to: PHONE.test(String(To)) ? To : null,
+        recordingUrl:
+          recordingUrl &&
+          twilioMessages.ACCOUNT_SID.test(accountSid) &&
+          twilioMessages.recordingUrlPattern(accountSid).test(recordingUrl)
+            ? recordingUrl
+            : null,
+        durationSeconds: Number.isInteger(duration) && duration >= 0 && duration <= 3600 ? duration : null,
+      };
+      if (!record.callSid || !record.from || !record.to) {
+        console.warn("Voicemail webhook had malformed fields; not stored", { callSid: record.callSid });
+      } else {
+        try {
+          await db.logVoicemail(record);
+        } catch (err) {
+          console.error("Failed to log voicemail", err.message);
+        }
       }
       if (inbox) inbox.invalidate(From);
       const twiml = new twilio.twiml.VoiceResponse();

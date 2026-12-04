@@ -86,7 +86,7 @@ function createLoginRouter() {
             .type("html")
             .send(loginPage({ error: "send_failed" }));
         }
-        req.session.authedEmail = email;
+        auth.startSession(req.session, email);
         req.session.save((saveErr) => {
           if (saveErr) {
             console.error("Failed to save session on login", saveErr.message);

@@ -159,7 +159,7 @@ function createInboxRouter({ db, inbox, twilioMessages, client }) {
     await db.removeStaffMember(d.id);
     return "staff_removed";
   });
-  settingsForm("/settings/route-inbound", z.object({}).passthrough(), async () => {
+  settingsForm("/settings/route-inbound", z.object({}), async () => {
     try {
       const result = await twilioMessages.routeInboundHere(client, {
         smsUrl: `${auth.getAppBaseUrl()}/webhooks/twilio-sms`,
