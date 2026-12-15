@@ -15,7 +15,7 @@ function createLoginRouter() {
 
   function loginPage(options) {
     return views.loginPage({
-      email: auth.ALLOWED_LOGIN_EMAIL,
+      email: "", // more than one person can log in now, so each types their own address
       tokenTtlMinutes: auth.TOKEN_TTL_MINUTES,
       ...options,
     });
