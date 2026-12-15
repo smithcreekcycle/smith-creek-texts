@@ -3,9 +3,18 @@ const nodemailer = require("nodemailer");
 const geoip = require("geoip-lite");
 const db = require("./db");
 
-// Only this address is allowed to request a login link. Override with the
-// ALLOWED_LOGIN_EMAIL env var if that ever needs to change.
-const ALLOWED_LOGIN_EMAIL = (process.env.ALLOWED_LOGIN_EMAIL || "info@smithcreekcycle.ca").toLowerCase();
+// Only these addresses are allowed to request a login link. Override with the
+// ALLOWED_LOGIN_EMAILS env var (comma-separated) if the list ever needs to change.
+const ALLOWED_LOGIN_EMAILS = (
+    process.env.ALLOWED_LOGIN_EMAILS ||
+    process.env.ALLOWED_LOGIN_EMAIL ||
+    "info@smithcreekcycle.ca,manager@smithcreekcycle.ca,service@smithcreekcycle.ca"
+)
+    .split(",")
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+// Kept for older callers: the first address on the list.
+const ALLOWED_LOGIN_EMAIL = ALLOWED_LOGIN_EMAILS[0];
 
 const TOKEN_TTL_MINUTES = 15;
 const SESSION_MAX_AGE_MS = 5 * 24 * 60 * 60 * 1000; // "stay logged in" for up to 5 days
@@ -65,7 +74,7 @@ async function sendLoginLink(email, token) {
 // used to probe which email addresses are allowed.
 async function requestLoginLink(rawEmail) {
     const normalized = String(rawEmail || "").trim().toLowerCase();
-    if (normalized !== ALLOWED_LOGIN_EMAIL) {
+    if (!ALLOWED_LOGIN_EMAILS.includes(normalized)) {
           console.warn("Login link requested for a non-allowed address", { attempted: normalized });
           return;
     }
@@ -114,6 +123,7 @@ function requireCanada(req, res, next) {
 
 module.exports = {
     ALLOWED_LOGIN_EMAIL,
+    ALLOWED_LOGIN_EMAILS,
     TOKEN_TTL_MINUTES,
     SESSION_MAX_AGE_MS,
     getAppBaseUrl,
