@@ -186,6 +186,7 @@ function feedbackStateLabel(r) {
           opted_out: "Not texted: replied STOP before",
           asked_recently: "Not texted: asked recently",
           too_late: "Not texted: too long after the order",
+          switched_off: "Not texted: switched off before it was due",
           cancelled: "Not texted: order cancelled",
           under_threshold: "Not texted: refunded below $300",
           phone_changed: "Not texted: number changed",
@@ -201,37 +202,27 @@ function feedbackCard(shell, f) {
     return `<section class="card"><h2>Purchase feedback</h2><p class="muted">Couldn't load this right now. Refresh in a moment.</p></section>`;
   }
   const csrf = `<input type="hidden" name="_csrf" value="${escapeHtml(shell.csrfToken)}">`;
-  const on = f.settings.enabled;
-  const n = f.numbers;
   const dollars = (cents) => (Number.isSafeInteger(cents) ? `$${(cents / 100).toFixed(2)}` : "");
   const threshold = `$${Math.round(f.thresholdCents / 100)}`;
   const stat = (label, value) => `<tr><td>${escapeHtml(label)}</td><td><strong>${escapeHtml(value)}</strong></td></tr>`;
   const option = (value, label, current) =>
     `<option value="${escapeHtml(value)}"${value === current ? " selected" : ""}>${escapeHtml(label)}</option>`;
-  const recent = f.recent
-    .map(
-      (r) => `<tr><td>${escapeHtml(r.order || "")}</td><td>${escapeHtml(r.customer || "")}</td><td>${escapeHtml(dollars(r.totalCents))}</td>
-<td>${r.score ? `${escapeHtml(r.score)}/10` : ""}</td><td>${escapeHtml(feedbackStateLabel(r))}</td></tr>`,
-    )
-    .join("");
-  return `<section class="card">
-<h2>Purchase feedback <span class="tag tag-${on ? "ok" : "off"}">${on ? "On" : "Off"}</span></h2>
-<p>After a paid order over ${escapeHtml(threshold)} is picked up or shipped, the customer gets one text asking how happy they were, 1 to 10. It goes out the next day for in-store orders and a week after shipping for online orders, between 10am and 6pm.</p>
-<p>A 10 gets a thank-you and the Google review link. A 1 to 9 is asked what would have made it a 10, and the conversation sits under Needs reply in the Inbox, tagged with the score, until someone marks it done.</p>
-<p class="muted">Only customers with a text opt-in on file are texted (a "SMS consent: YES" note in Shopify, or consent recorded in this app). No one is asked more than once every 90 days, imported Lightspeed sales and deposits are left out, and switching it on never reaches back to earlier orders.</p>
-<form method="POST" action="/automations/feedback" class="stack">
+
+  // One card per automation: its own switch, timing, question and numbers.
+  function automation({ channel, title, what, when }) {
+    const on = f.settings.channels[channel].enabled;
+    const n = f.numbers[channel];
+    return `<section class="card">
+<h2>${escapeHtml(title)} <span class="tag tag-${on ? "ok" : "off"}">${on ? "On" : "Off"}</span></h2>
+<p>${escapeHtml(what)}</p>
+<p>${escapeHtml(when)}</p>
+<form method="POST" action="/automations/feedback" class="row">
 ${csrf}
-<label class="field">Feedback texts
-<select name="enabled">${option("off", "Off", on ? "on" : "off")}${option("on", "On", on ? "on" : "off")}</select></label>
-<label class="field">Who gets the Google review link
-<select name="reviewAsk">${option("tens", "Only customers who answer 10", f.settings.reviewAsk)}${option("everyone", "Everyone who answers", f.settings.reviewAsk)}</select></label>
+<input type="hidden" name="channel" value="${escapeHtml(channel)}">
+<select name="enabled" aria-label="${escapeHtml(title)}">${option("off", "Off", on ? "on" : "off")}${option("on", "On", on ? "on" : "off")}</select>
 <button type="submit" class="btn btn-orange">Save</button>
 </form>
-<p class="muted">Google's review rules say a business shouldn't ask only its happy customers for reviews. "Everyone who answers" adds the link to the 1 to 9 text as well.</p>
-<h2>The texts</h2>
-<p><strong>The question:</strong> ${escapeHtml(f.texts.ask)}</p>
-<p><strong>They answer 10:</strong> ${escapeHtml(f.texts.ten)}</p>
-<p><strong>They answer 1 to 9:</strong> ${escapeHtml(f.texts.low)}</p>
+<p><strong>The question:</strong> ${escapeHtml(f.texts.ask[channel])}</p>
 <h2>Last ${escapeHtml(f.days)} days</h2>
 <div class="table-wrap"><table class="table">
 ${stat("Asked", n.asked)}
@@ -244,10 +235,45 @@ ${stat("Not texted: no text opt-in on file", n.noOptIn)}
 ${stat("Not texted: no mobile number on the order", n.noPhone)}
 ${n.failed ? stat("Texts that didn't send", n.failed) : ""}
 </table></div>
+</section>`;
+  }
+
+  const recent = f.recent
+    .map(
+      (r) => `<tr><td>${escapeHtml(r.order || "")}</td><td>${escapeHtml(r.customer || "")}</td><td>${escapeHtml(r.channel === "online" ? "Online" : "In store")}</td><td>${escapeHtml(dollars(r.totalCents))}</td>
+<td>${r.score ? `${escapeHtml(r.score)}/10` : ""}</td><td>${escapeHtml(feedbackStateLabel(r))}</td></tr>`,
+    )
+    .join("");
+
+  return `${automation({
+    channel: "instore",
+    title: "In-store feedback",
+    what: `After a paid order over ${threshold} at the till (or a quote paid as a draft order) is handed over, the customer gets one text asking how happy they were, 1 to 10.`,
+    when: "It goes out the next day, between 10am and 6pm. A till sale that was shipped waits a week after shipping.",
+  })}
+${automation({
+  channel: "online",
+  title: "Online feedback",
+  what: `After a paid website order over ${threshold}, the customer gets the same question.`,
+  when: `It goes out ${f.onlineDelayDays} days after the purchase, between 10am and 6pm. A pre-order that ships late waits until a week after it ships.`,
+})}
+<section class="card">
+<h2>What happens with the answer</h2>
+<p>A 10 gets a thank-you and the Google review link. A 1 to 9 is asked what would have made it a 10, and the conversation sits under Needs reply in the Inbox, tagged with the score, until someone marks it done.</p>
+<p><strong>They answer 10:</strong> ${escapeHtml(f.texts.ten)}</p>
+<p><strong>They answer 1 to 9:</strong> ${escapeHtml(f.texts.low)}</p>
+<form method="POST" action="/automations/feedback" class="stack">
+${csrf}
+<label class="field">Who gets the Google review link
+<select name="reviewAsk">${option("tens", "Only customers who answer 10", f.settings.reviewAsk)}${option("everyone", "Everyone who answers", f.settings.reviewAsk)}</select></label>
+<button type="submit" class="btn">Save</button>
+</form>
+<p class="muted">Google's review rules say a business shouldn't ask only its happy customers for reviews. "Everyone who answers" adds the link to the 1 to 9 text as well.</p>
+<p class="muted">Both automations only text customers with a text opt-in on file (a "SMS consent: YES" note in Shopify, or consent recorded in this app). No one is asked more than once every 90 days, imported Lightspeed sales and deposits are left out, and switching one on never reaches back to earlier orders.</p>
 ${
   recent
     ? `<h2>Latest</h2><div class="table-wrap"><table class="table">
-<tr><th>Order</th><th>Customer</th><th>Total</th><th>Score</th><th>Where it stands</th></tr>
+<tr><th>Order</th><th>Customer</th><th>Where</th><th>Total</th><th>Score</th><th>Where it stands</th></tr>
 ${recent}
 </table></div>`
     : ""
@@ -257,8 +283,11 @@ ${recent}
 
 function automationsPage(shell, { feedback = null, notice = null } = {}) {
   const NOTICES = {
-    feedback_on: "Saved. Feedback texts are on for orders completed from now on.",
-    feedback_off: "Saved. Feedback texts are off.",
+    instore_on: "Saved. In-store feedback texts are on for orders completed from now on.",
+    instore_off: "Saved. In-store feedback texts are off.",
+    online_on: "Saved. Online feedback texts are on for orders completed from now on.",
+    online_off: "Saved. Online feedback texts are off.",
+    review_saved: "Saved.",
     invalid: "That didn't look right. Check it and try again.",
   };
   const message = notice && Object.prototype.hasOwnProperty.call(NOTICES, notice) ? NOTICES[notice] : null;

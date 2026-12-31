@@ -29,12 +29,15 @@ Twilio (texts and voicemail), Shopify (customers and orders), Hubtiger
   no app can change that.
 - **Settings** - saved replies, the team names staff send as, and the
   switch that points incoming texts at this app.
-- **Purchase feedback** - after a paid order over $300 is picked up or
-  shipped, the customer gets one text asking how happy they were, 1 to 10.
+- **Purchase feedback** - two automations, one for in-store orders and
+  one for online orders, each with its own switch. After a paid order over
+  $300 the customer gets one text asking how happy they were, 1 to 10: the
+  next day in store, 21 days after the purchase online.
   A 10 is thanked and sent the Google review link. A 1 to 9 is asked what
   would have made it a 10, and the conversation sits under Needs reply,
-  tagged with the score, until someone marks it done. Off until it's
-  switched on from the Automatic texts page, which also shows the numbers.
+  tagged with the score, until someone marks it done. Each is off until
+  it's switched on from the Automatic texts page, which also shows each
+  one's numbers.
   Only customers with a text opt-in on file are texted; see
   [Purchase feedback](#purchase-feedback) below.
 - **Workshop** - shown as not connected: Hubtiger has no API this app can
@@ -181,15 +184,23 @@ this app. A customer who only texted the shop first has not opted in to
 this. A `NO` on the note, or a STOP, always wins. No one is asked more than
 once every 90 days.
 
-**When.** The day after an in-store order, a week after an online order
-ships, between 10am and 6pm shop time.
+**When.** Two automations, by where the order was placed:
+
+- *In store* (the till, and quotes paid as draft orders): the day after the
+  order is handed over. A till sale that was shipped waits a week after
+  shipping.
+- *Online* (the website): 21 days after the purchase. A pre-order that
+  ships late waits until a week after it ships.
+
+Always between 10am and 6pm shop time.
 
 **Answers.** A reply that is plainly a number from 1 to 10 is the score.
 Anything else is left in the Inbox for a person. Each score is written into
 the conversation as a team note.
 
-**Safety catches.** Switching it on only counts orders completed from that
-moment, so it can never reach back through old orders. At most 25 questions
+**Safety catches.** Switching an automation on only counts orders completed
+from that moment, so it can never reach back through old orders. Switching
+one off also drops any of its texts still waiting to go. At most 25 questions
 go out in any 24 hours. A text that may or may not have been sent is never
 sent again.
 
@@ -199,7 +210,9 @@ Settings that can be changed with environment variables (all optional):
 | --- | --- | --- |
 | `FEEDBACK_MIN_TOTAL_CENTS` | `30000` | Orders must be over this |
 | `FEEDBACK_DELAY_HOURS_PICKUP` | `24` | Wait after an in-store order |
-| `FEEDBACK_DELAY_HOURS_SHIPPED` | `168` | Wait after an online order ships |
+| `FEEDBACK_DELAY_HOURS_SHIPPED` | `168` | Least wait after any order ships |
+| `FEEDBACK_DELAY_DAYS_ONLINE` | `21` | Wait after an online purchase |
+| `FEEDBACK_ONLINE_SOURCES` | `web` | Which order sources count as online |
 | `FEEDBACK_SEND_FROM_HOUR` / `FEEDBACK_SEND_UNTIL_HOUR` | `10` / `18` | Sending hours, shop time |
 | `FEEDBACK_COOLDOWN_DAYS` | `90` | Minimum gap between questions to one customer |
 | `FEEDBACK_DAILY_CAP` | `25` | Most questions sent in 24 hours |
