@@ -47,9 +47,10 @@ const schemas = {
   name: z.object({ name: z.string().trim().min(1).max(40) }),
   reply: z.object({ title: z.string().trim().min(1).max(60), body: z.string().trim().min(1).max(1000) }),
   id: z.object({ id: z.coerce.number().int().positive() }),
+  feedback: z.object({ enabled: z.enum(["on", "off"]), reviewAsk: z.enum(["tens", "everyone"]) }),
 };
 
-function createInboxRouter({ db, inbox, twilioMessages, client }) {
+function createInboxRouter({ db, inbox, twilioMessages, client, feedback = null }) {
   const router = express.Router();
 
   const { shell, currentStaff } = createFrame({ db, twilioMessages });
@@ -102,7 +103,41 @@ function createInboxRouter({ db, inbox, twilioMessages, client }) {
   router.get(
     "/automations",
     staffOnly,
-    asyncHandler(async (req, res) => res.type("html").send(appViews.automationsPage(await shell(req)))),
+    asyncHandler(async (req, res) => {
+      const base = await shell(req);
+      let summary = null;
+      if (feedback) {
+        try {
+          summary = await feedback.summary();
+        } catch (err) {
+          console.error("[automations] couldn't load the feedback summary", err.message);
+        }
+      }
+      const notice = typeof req.query.notice === "string" ? req.query.notice : null;
+      res.type("html").send(appViews.automationsPage(base, { feedback: summary, notice }));
+    }),
+  );
+
+  // The feedback loop's switch, and who is sent the Google review link.
+  router.post(
+    "/automations/feedback",
+    ...staffOnly,
+    security.staffActionLimiter,
+    security.verifyCsrf,
+    asyncHandler(async (req, res) => {
+      const parsed = schemas.feedback.safeParse(req.body || {});
+      if (!feedback || !parsed.success) return res.redirect("/automations?notice=invalid");
+      const before = await feedback.getSettings();
+      const after = await feedback.saveSettings({
+        enabled: parsed.data.enabled === "on",
+        reviewAsk: parsed.data.reviewAsk,
+      });
+      if (before.enabled !== after.enabled) {
+        const { staffName } = await currentStaff(req);
+        console.log("[automations] purchase feedback switched", { on: after.enabled, by: staffName });
+      }
+      res.redirect(`/automations?notice=${after.enabled ? "feedback_on" : "feedback_off"}`);
+    }),
   );
 
   async function routingStatus() {

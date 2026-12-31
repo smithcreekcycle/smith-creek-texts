@@ -12,7 +12,7 @@ const { maskPhone } = require("../phone");
 // that, so a slow relay can never cost us the reply to Twilio.
 const HUBTIGER_TIMEOUT_MS = 8_000;
 
-function createTwilioWebhookRouter({ db, inbox = null }) {
+function createTwilioWebhookRouter({ db, inbox = null, feedback = null }) {
   const router = express.Router();
   const verified = security.requireTwilioSignature;
 
@@ -21,7 +21,7 @@ function createTwilioWebhookRouter({ db, inbox = null }) {
     "/webhooks/twilio-sms",
     verified,
     asyncHandler(async (req, res) => {
-      const { From, MessageSid } = req.body || {};
+      const { From, MessageSid, Body } = req.body || {};
       // The message text itself stays out of the logs.
       console.log("Incoming SMS", { from: maskPhone(From), MessageSid });
       // The inbox reads conversations live from Twilio; tell it to look again.
@@ -45,6 +45,16 @@ function createTwilioWebhookRouter({ db, inbox = null }) {
         }
       }
       res.type("text/xml").send("<Response></Response>");
+
+      // After Twilio has its answer: if this is a 1-10 reply to a feedback
+      // text, record it and send the follow-up. Not awaited, so a slow send
+      // can never make Twilio time out and retry the webhook. handleInbound
+      // doesn't throw; the catch is belt and braces.
+      if (feedback) {
+        feedback
+          .handleInbound({ from: From, body: Body, messageSid: MessageSid })
+          .catch((err) => console.error("Feedback reply handling failed", { error: err.message, MessageSid }));
+      }
     }),
   );
 

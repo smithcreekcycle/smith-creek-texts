@@ -157,14 +157,20 @@ function createInbox({
       const state = states.get(r.phone) || {};
       const resolvedAt = state.resolved_at ? new Date(state.resolved_at).toISOString() : null;
       const readAt = state.last_read_at ? new Date(state.last_read_at).toISOString() : null;
-      const needsReply = Boolean(
-        r.last && r.last.inbound && !r.optedOut && (!resolvedAt || resolvedAt < r.lastInboundAt),
-      );
+      // A conversation staff were asked to follow up on (a feedback score
+      // under 10) stays open until someone marks it done, even though the
+      // last text in it is ours.
+      const followupAt = state.followup_at ? new Date(state.followup_at).toISOString() : null;
+      const followup = Boolean(followupAt && !r.optedOut && (!resolvedAt || resolvedAt < followupAt));
+      const needsReply =
+        followup ||
+        Boolean(r.last && r.last.inbound && !r.optedOut && (!resolvedAt || resolvedAt < r.lastInboundAt));
       return {
         phone: r.phone,
         lastAt: r.lastAt,
         last: r.last,
         needsReply,
+        flag: followup ? state.followup_label || "Follow up" : null,
         unread: Boolean(r.lastInboundAt && (!readAt || readAt < r.lastInboundAt)),
         optedOut: r.optedOut,
         assignedTo: state.assigned_to || null,
@@ -281,8 +287,11 @@ function createInbox({
 
     const state = states.get(phone) || {};
     const shopifyConsent = panel && !panel.error ? panel.consent : null;
+    const followupAt = state.followup_at ? new Date(state.followup_at) : null;
+    const followupOpen = Boolean(followupAt && (!state.resolved_at || new Date(state.resolved_at) < followupAt));
     return {
       phone,
+      followup: followupOpen ? { label: state.followup_label || "Follow up", at: followupAt.toISOString() } : null,
       items,
       scheduled: scheduled.map((s) => ({
         id: s.id,

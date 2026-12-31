@@ -10,6 +10,7 @@
 const express = require("express");
 const asyncHandler = require("./asyncHandler");
 const { TOPICS, WEBHOOK_PATH, verifyWebhook } = require("../shopifyWebhooks");
+const { parseMoneyToCents } = require("../money");
 
 // Shopify order IDs are plain integers in webhook payloads.
 function orderGid(value) {
@@ -36,7 +37,19 @@ function readEvent(topic, payload, sku) {
   return { orderId: orderGid(payload.id), mentionsDeposit: hasDepositLine(payload.line_items, sku) };
 }
 
-function createShopifyWebhookRouter({ db, storeCredit }) {
+// Whether an order payload could be big enough for the feedback loop. Only
+// a filter to save a lookup on small orders; the real decision is made on
+// the order as read from the Admin API (feedback.js). An amount that can't
+// be read counts as "maybe".
+function couldEarnFeedback(topic, payload, minTotalCents) {
+  if (topic !== "orders/paid" && topic !== "orders/updated") return false;
+  if (!payload || typeof payload !== "object") return false;
+  const amount = payload.current_total_price != null ? payload.current_total_price : payload.total_price;
+  const cents = parseMoneyToCents(amount);
+  return cents === null || cents > minTotalCents;
+}
+
+function createShopifyWebhookRouter({ db, storeCredit, feedback = null }) {
   const router = express.Router();
 
   // Response codes are chosen for Shopify's retry behaviour (it redelivers
@@ -77,6 +90,16 @@ function createShopifyWebhookRouter({ db, storeCredit }) {
       const event = readEvent(topic, payload, storeCredit.sku);
       if (!event || !event.orderId) return res.sendStatus(200);
 
+      // The feedback loop gets a look at orders over its threshold. Not
+      // awaited and never allowed to change the answer Shopify gets: the
+      // deposit handling below is what the response code is for, and a
+      // periodic sweep catches anything this misses.
+      if (feedback && couldEarnFeedback(topic, payload, feedback.config.minTotalCents)) {
+        feedback
+          .considerOrder(event.orderId)
+          .catch((err) => console.error("[shopify-webhook] feedback check failed", { error: err.message }));
+      }
+
       try {
         // Worth a look if the payload shows a deposit line, or if this is an
         // order we've already issued credit for (a refund by amount carries
@@ -105,3 +128,4 @@ function createShopifyWebhookRouter({ db, storeCredit }) {
 
 module.exports = createShopifyWebhookRouter;
 module.exports.readEvent = readEvent;
+module.exports.couldEarnFeedback = couldEarnFeedback;
