@@ -172,6 +172,21 @@ Store sales channel.
   can't send the same one twice. A text more than 30 minutes late (the free
   Render instance was asleep) is marked missed rather than sent late.
 
+## Text receipt (POS)
+
+- **The request names an order, never a phone number.** The server reads
+  the order from Shopify and texts the mobile number on that order's
+  customer. A request can't redirect a receipt to another number or change
+  what it says.
+- **The receipt link is Shopify's own order status page** for that order,
+  on the shop's domain, and is only sent if it is an https address. The
+  preview shown on the tablet leaves the link out.
+- **Same rules as every text:** the consent check, the STOP check and the
+  confirmation-first rule all run, because it is sent through the same
+  function as a staff reply.
+- **A double tap sends one receipt.** The order is claimed before the send;
+  a second request inside a minute is refused.
+
 ## Purchase feedback texts
 
 - **The only texts this app sends without a person pressing a button** (apart

@@ -361,7 +361,17 @@ function createInbox({
     return [`${baseUrl}/m/${mediaToken}`];
   }
 
-  async function sendText({ phone: rawPhone, body, mediaToken = null, staffName, consentMethod = null }) {
+  // What a text sent through sendText may be recorded as.
+  const SEND_KINDS = new Set(["staff", "receipt"]);
+
+  async function sendText({
+    phone: rawPhone,
+    body,
+    mediaToken = null,
+    staffName,
+    consentMethod = null,
+    kind = "staff",
+  }) {
     const phone = requirePhone(rawPhone);
     const text = cleanBody(body);
     const mediaUrls = await mediaUrlsFor(mediaToken);
@@ -382,7 +392,7 @@ function createInbox({
         "twilio_refused",
       );
     }
-    await db.recordMessageMeta({ messageSid: sent.sid, phone, staffName, kind: "staff" });
+    await db.recordMessageMeta({ messageSid: sent.sid, phone, staffName, kind: SEND_KINDS.has(kind) ? kind : "staff" });
     invalidate(phone);
     return { sid: sent.sid };
   }

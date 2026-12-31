@@ -58,6 +58,8 @@ export const api = {
   staff: () => request("GET", "/api/pos/staff"),
   send: (payload) => request("POST", "/api/pos/send", payload),
   markRead: (phone) => request("POST", "/api/pos/read", { phone }),
+  receiptPreview: (orderId) => request("GET", `/api/pos/receipt?orderId=${encodeURIComponent(String(orderId))}`),
+  sendReceipt: (payload) => request("POST", "/api/pos/receipt", payload),
 };
 
 // "(250) 555-1234" for display.
