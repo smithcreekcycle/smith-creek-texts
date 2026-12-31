@@ -20,6 +20,13 @@ Twilio (texts and voicemail), Shopify (customers and orders), Hubtiger
   conversations need a reply) and "Text customer" on customer and order
   screens. Staff reply right in POS without logging in to the web app. The
   extension lives in `pos-app/`; see `pos-app/README.md` to redeploy it.
+- **Text receipt** - on the screen that comes up after a sale (More actions >
+  Text receipt) and inside "Text customer" on an order. Sends the order's
+  receipt link from the shop number, so the customer's reply lands in the
+  Inbox. It goes to the mobile number on the order's customer in Shopify and
+  follows the same consent and STOP rules as any other text. POS's own
+  "Text" receipt option is Shopify's and always sends from Shopify's number;
+  no app can change that.
 - **Settings** - saved replies, the team names staff send as, and the
   switch that points incoming texts at this app.
 - **Purchase feedback** - after a paid order over $300 is picked up or

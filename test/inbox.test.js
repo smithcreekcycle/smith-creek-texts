@@ -374,6 +374,16 @@ test("send: goes from the shop number with a delivery callback and is attributed
   assert.equal(world.meta.get(r.sid).staff_name, "Brian");
 });
 
+test("send: a receipt is recorded as a receipt; anything else it's called stays a staff text", async () => {
+  const world = makeWorld({ messages: [msg({ sid: "1", inbound: true, body: "Hi" })] });
+  const receipt = await world.inbox.sendText({ phone: DANA, body: "Here's your receipt", staffName: "Brian", kind: "receipt" });
+  assert.equal(world.meta.get(receipt.sid).kind, "receipt");
+  const odd = await world.inbox.sendText({ phone: DANA, body: "Hello", staffName: "Brian", kind: "consent_confirmation" });
+  assert.equal(world.meta.get(odd.sid).kind, "staff");
+  const plain = await world.inbox.sendText({ phone: DANA, body: "Hello again", staffName: "Brian" });
+  assert.equal(world.meta.get(plain.sid).kind, "staff");
+});
+
 test("send: an opted-out customer can't be texted, and Twilio isn't even asked", async () => {
   const world = makeWorld({ messages: [msg({ sid: "1", inbound: true, body: "STOP" })] });
   await assert.rejects(

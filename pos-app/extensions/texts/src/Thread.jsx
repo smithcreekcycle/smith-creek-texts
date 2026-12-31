@@ -6,11 +6,14 @@ const STAFF_KEY = "sendingAs";
 
 // One customer's conversation: reply box on top (no scrolling to reach it on
 // a tablet), then the messages, newest first.
-export function Thread({ phone, name: knownName, onBack }) {
+// With an orderId (the order screen), there's also a button that texts that
+// order's receipt link.
+export function Thread({ phone, name: knownName, onBack, orderId = null }) {
   const [thread, setThread] = useState(null);
   const [error, setError] = useState(null);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [sendingReceipt, setSendingReceipt] = useState(false);
   const [consentMethod, setConsentMethod] = useState(null);
   const [staff, setStaff] = useState([]);
   const [sendingAs, setSendingAs] = useState(null);
@@ -98,6 +101,26 @@ export function Thread({ phone, name: knownName, onBack }) {
     }
   }
 
+  async function sendReceipt() {
+    if (!orderId || sendingReceipt) return;
+    if (needsConsent && !consentMethod) {
+      setError("Ask the customer if they agree to texts first, then choose how they said yes.");
+      return;
+    }
+    setSendingReceipt(true);
+    setError(null);
+    try {
+      await api.sendReceipt({ orderId, consentMethod: needsConsent ? consentMethod : null, staffName: sendingAs });
+      setConsentMethod(null);
+      shopify.toast.show("Receipt texted");
+      setThread(await api.thread(phone));
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSendingReceipt(false);
+    }
+  }
+
   const items = thread ? [...thread.items].reverse().slice(0, 40) : [];
 
   return (
@@ -182,6 +205,16 @@ export function Thread({ phone, name: knownName, onBack }) {
                   >
                     Send text
                   </s-button>
+                  {orderId ? (
+                    <s-button
+                      variant="secondary"
+                      loading={sendingReceipt}
+                      disabled={needsConsent && !consentMethod}
+                      onClick={sendReceipt}
+                    >
+                      Text receipt for this order
+                    </s-button>
+                  ) : null}
                 </s-stack>
               </s-section>
             ) : null}

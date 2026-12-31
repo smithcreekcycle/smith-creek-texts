@@ -33,3 +33,14 @@ module = "./src/MenuItem.jsx"
 [[extensions.targeting]]
 target = "pos.order-details.action.render"
 module = "./src/OrderModal.jsx"
+
+# The screen after a sale: "Text receipt" sends the receipt link from the
+# shop number. (POS's own Text option on that screen is Shopify's and always
+# sends from Shopify's number; an app can't change it.)
+[[extensions.targeting]]
+target = "pos.purchase.post.action.menu-item.render"
+module = "./src/ReceiptMenuItem.jsx"
+
+[[extensions.targeting]]
+target = "pos.purchase.post.action.render"
+module = "./src/ReceiptModal.jsx"

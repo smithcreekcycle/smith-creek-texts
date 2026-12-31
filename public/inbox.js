@@ -390,6 +390,8 @@
         return (item.from || "Shop") + " · sent later";
       case "pay_link":
         return (item.from || "Shop") + " · pay link";
+      case "receipt":
+        return (item.from || "Shop") + " · receipt";
       case "consent_confirmation":
         return "Automatic · texting confirmation";
       case "feedback_ask":

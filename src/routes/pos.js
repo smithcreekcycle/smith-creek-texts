@@ -7,8 +7,9 @@
 // that has been given access to the app. Same geo rule as the staff pages.
 //
 // It's deliberately narrower than the web inbox: list, read, reply (with
-// saved replies and the consent check), mark read. No photos, pay links,
-// notes or settings - those stay in the web app.
+// saved replies and the consent check), mark read, and text an order's
+// receipt link. No photos, pay links, notes or settings - those stay in the
+// web app.
 
 const express = require("express");
 const rateLimit = require("express-rate-limit");
@@ -16,6 +17,7 @@ const { z } = require("zod");
 const auth = require("../auth");
 const { verifySessionToken, PosAuthError } = require("../posAuth");
 const { customerById } = require("../shopifyCustomers");
+const { orderForReceipt } = require("../shopifyReceipts");
 const asyncHandler = require("./asyncHandler");
 
 // Where POS extension requests come from, per Shopify's docs.
@@ -33,7 +35,25 @@ const schemas = {
     staffName: z.string().max(40).nullable().optional(),
   }),
   phone: z.object({ phone: phoneField }),
+  receipt: z.object({
+    orderId: z.union([z.string(), z.number()]).transform((v) => String(v)),
+    consentMethod: z.enum(["in_store", "phone"]).nullable().optional(),
+    staffName: z.string().max(40).nullable().optional(),
+  }),
 };
+
+// A second tap on "Send receipt" inside this window is a double tap, not a
+// second request.
+const RECEIPT_REPEAT_MS = 60_000;
+
+// The receipt text. Written to the brand guide's rules for texts: short, no
+// emoji, names the shop, says how to stop.
+function receiptText({ firstName, orderName, receiptUrl }) {
+  const first = /^[\p{L}][\p{L}'-]{1,24}$/u.test(String(firstName || "")) ? firstName : null;
+  const hello = first ? `Hi ${first}, it's Smith Creek Cycle.` : "Hi, it's Smith Creek Cycle.";
+  const which = orderName ? ` for order ${orderName}` : "";
+  return `${hello} Here's your receipt${which}: ${receiptUrl}\nReply STOP to opt out.`;
+}
 
 function previewOf(last) {
   if (!last) return "";
@@ -56,9 +76,50 @@ function posCors(req, res, next) {
   return next();
 }
 
-function createPosRouter({ db, inbox, verify = verifySessionToken, lookupCustomer = customerById }) {
+function createPosRouter({
+  db,
+  inbox,
+  verify = verifySessionToken,
+  lookupCustomer = customerById,
+  lookupOrder = orderForReceipt,
+  now = () => Date.now(),
+}) {
   const router = express.Router();
   router.use("/api/pos", posCors);
+
+  // Order id -> when its receipt was last texted from POS. Only there to
+  // catch a double tap; it doesn't need to survive a restart.
+  const recentReceipts = new Map();
+
+  function refuse(message, code) {
+    const err = new Error(message);
+    err.expose = true;
+    err.code = code || null;
+    return err;
+  }
+
+  // The order on the POS screen, checked for everything a receipt needs.
+  async function receiptOrder(rawId) {
+    const id = String(rawId == null ? "" : rawId);
+    if (!/^[0-9]{1,20}$/.test(id)) throw refuse("No order to send a receipt for.", "no_order");
+    const order = await lookupOrder(id);
+    if (!order) throw refuse("Couldn't find that order in Shopify. Give it a few seconds and try again.", "no_order");
+    if (order.cancelled) throw refuse("This order was cancelled, so there's no receipt to send.", "cancelled");
+    if (!order.receiptUrl) throw refuse("Shopify didn't give a receipt link for this order.", "no_link");
+    if (!order.customer) {
+      throw refuse(
+        "There's no customer on this order. Add the customer to the order in POS, then send the receipt.",
+        "no_customer",
+      );
+    }
+    if (!order.customer.phone) {
+      throw refuse(
+        `${order.customer.name || "This customer"} has no mobile number in Shopify. Add one to their profile, then send the receipt.`,
+        "no_phone",
+      );
+    }
+    return { id, order };
+  }
 
   function requirePosToken(req, res, next) {
     const header = String(req.get("authorization") || "");
@@ -240,7 +301,70 @@ function createPosRouter({ db, inbox, verify = verifySessionToken, lookupCustome
     api(async (req) => inbox.markRead(body(schemas.phone, req).phone)),
   );
 
+  // "Text receipt": what will be sent and to whom, shown before staff send.
+  router.get(
+    "/api/pos/receipt",
+    ...read,
+    api(async (req) => {
+      const { order } = await receiptOrder(typeof req.query.orderId === "string" ? req.query.orderId : "");
+      const t = await inbox.getThread(order.customer.phone);
+      const shopify = t.consent.shopify;
+      return {
+        orderName: order.name,
+        customerName: order.customer.name,
+        phone: order.customer.phone,
+        optedOut: Boolean(t.optedOut),
+        needsConsent: !(t.hasHistory || t.consent.app || (shopify && shopify.agreed)),
+        saidNo: Boolean(shopify && shopify.agreed === false),
+        message: receiptText({
+          firstName: order.customer.firstName,
+          orderName: order.name,
+          receiptUrl: "(receipt link)",
+        }),
+      };
+    }),
+  );
+
+  // Sends it. The number always comes from the order's customer in Shopify,
+  // never from the request, and goes through the same consent and STOP
+  // rules as any other text (inbox.sendText).
+  router.post(
+    "/api/pos/receipt",
+    ...write,
+    api(async (req) => {
+      const d = body(schemas.receipt, req);
+      const { id, order } = await receiptOrder(d.orderId);
+      const last = recentReceipts.get(id);
+      if (last && now() - last < RECEIPT_REPEAT_MS) {
+        throw refuse("This receipt was texted a moment ago. Wait a minute before sending it again.", "just_sent");
+      }
+      const staffName = await senderName(d.staffName);
+      // Claimed before the send, so two taps landing together can't both go.
+      recentReceipts.set(id, now());
+      let result;
+      try {
+        result = await inbox.sendText({
+          phone: order.customer.phone,
+          body: receiptText({
+            firstName: order.customer.firstName,
+            orderName: order.name,
+            receiptUrl: order.receiptUrl,
+          }),
+          consentMethod: d.consentMethod || null,
+          staffName,
+          kind: "receipt",
+        });
+      } catch (err) {
+        recentReceipts.delete(id);
+        throw err;
+      }
+      for (const [key, at] of recentReceipts) if (now() - at > RECEIPT_REPEAT_MS) recentReceipts.delete(key);
+      console.log("[pos] receipt texted from POS", { staffName, posUser: req.pos.userId, order: order.name });
+      return { sid: result.sid, phone: order.customer.phone };
+    }),
+  );
+
   return router;
 }
 
-module.exports = { createPosRouter, POS_ORIGINS };
+module.exports = { createPosRouter, POS_ORIGINS, receiptText };
