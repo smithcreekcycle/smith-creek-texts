@@ -191,7 +191,7 @@ Store sales channel.
 
 - **The only texts this app sends without a person pressing a button** (apart
   from the consent confirmation). Everything about them is built to fail
-  toward not sending: off by default, opt-in customers only, one per
+  toward not sending: both automations off by default, opt-in customers only, one per
   customer per 90 days, at most 25 in 24 hours, and nothing from before the
   switch was turned on.
 - **A webhook can't make it text anyone.** A Shopify order webhook only

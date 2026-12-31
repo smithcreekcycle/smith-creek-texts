@@ -8,6 +8,7 @@ const {
   createFeedback,
   loadConfig,
   assessOrder,
+  channelOf,
   dueTime,
   inSendWindow,
   moveIntoSendWindow,
@@ -57,7 +58,14 @@ function order(overrides = {}) {
   };
 }
 
-function makeWorld({ orders = [order()], enabledAt = NOON_ISH - days(10), reviewAsk = null } = {}) {
+// `enabledAt` switches both automations on at that moment (null: both off).
+// `onlineEnabledAt` overrides it for the online one (null: online off).
+function makeWorld({
+  orders = [order()],
+  enabledAt = NOON_ISH - days(10),
+  onlineEnabledAt = enabledAt,
+  reviewAsk = null,
+} = {}) {
   const world = {
     clock: NOON_ISH,
     orders: new Map(orders.map((o) => [o.id, o])),
@@ -73,8 +81,10 @@ function makeWorld({ orders = [order()], enabledAt = NOON_ISH - days(10), review
     failSend: null,
     orderReads: 0,
   };
-  if (enabledAt !== null) world.settings.set("feedback_enabled", { value: "on", updated_at: new Date(enabledAt) });
-  if (reviewAsk) world.settings.set("feedback_review_ask", { value: reviewAsk, updated_at: new Date(enabledAt) });
+  const on = (at) => ({ value: "on", updated_at: new Date(at) });
+  if (enabledAt !== null) world.settings.set("feedback_enabled_instore", on(enabledAt));
+  if (onlineEnabledAt !== null) world.settings.set("feedback_enabled_online", on(onlineEnabledAt));
+  if (reviewAsk) world.settings.set("feedback_review_ask", { value: reviewAsk, updated_at: new Date(NOON_ISH) });
   let nextId = 1;
   let sid = 500;
   const nowDate = () => new Date(world.clock);
@@ -182,8 +192,8 @@ function makeWorld({ orders = [order()], enabledAt = NOON_ISH - days(10), review
     async getFeedbackCounts() {
       const groups = new Map();
       for (const r of world.rows) {
-        const key = `${r.state}|${r.detail}`;
-        const g = groups.get(key) || { state: r.state, detail: r.detail, n: 0, sum: 0, scored: 0 };
+        const key = `${r.state}|${r.detail}|${r.source}`;
+        const g = groups.get(key) || { state: r.state, detail: r.detail, source: r.source, n: 0, sum: 0, scored: 0 };
         g.n += 1;
         if (r.score) {
           g.sum += r.score;
@@ -194,6 +204,7 @@ function makeWorld({ orders = [order()], enabledAt = NOON_ISH - days(10), review
       return [...groups.values()].map((g) => ({
         state: g.state,
         detail: g.detail,
+        source: g.source,
         n: g.n,
         avg_score: g.scored ? g.sum / g.scored : null,
       }));
@@ -255,8 +266,7 @@ async function askedWorld(options) {
 
 // ---- Which orders earn a question ------------------------------------------------
 
-const assess = (o, extra = {}) =>
-  assessOrder(o, config, { enabledAt: new Date(NOON_ISH - days(10)), now: new Date(NOON_ISH), ...extra });
+const assess = (o, extra = {}) => assessOrder(o, config, { enabledAt: new Date(NOON_ISH - days(10)), ...extra });
 
 test("an order over $300, paid and handed over, with a customer and a mobile number, is asked about", () => {
   assert.equal(assess(order()).decision, "ask");
@@ -300,9 +310,19 @@ test("nothing completed before the switch was turned on is asked about", () => {
   assert.equal(assess(order(), { enabledAt: null }).reason, "before_switch_on");
 });
 
-test("an order completed weeks ago is too old to ask about", () => {
+test("an order found so late that its text would be dropped is never queued", async () => {
   const old = order({ fulfilledAt: new Date(NOON_ISH - days(22)).toISOString() });
-  assert.equal(assess(old, { enabledAt: new Date(NOON_ISH - days(60)) }).reason, "too_old");
+  const world = makeWorld({ orders: [old], enabledAt: NOON_ISH - days(60) });
+  assert.deepEqual(await world.feedback.considerOrder(ORDER), { outcome: "no", reason: "too_old" });
+  assert.equal(world.rows.length, 0);
+});
+
+test("the website is the online automation; the till and paid quotes are in store", () => {
+  assert.equal(channelOf("web", config), "online");
+  assert.equal(channelOf("pos", config), "instore");
+  assert.equal(channelOf("shopify_draft_order", config), "instore");
+  assert.equal(channelOf("3426665", config), null);
+  assert.equal(channelOf(null, config), null);
 });
 
 test("a real purchase with no customer or no mobile number is counted, not texted", () => {
@@ -318,10 +338,25 @@ test("a real purchase with no customer or no mobile number is counted, not texte
 // its clocks in 2026; older databases still move them in November).
 const utc = { ...config, timeZone: "UTC" };
 
-test("in-store orders are asked the next day, shipped orders a week later", () => {
+test("in-store orders are asked the next day; a till sale that was shipped, a week after shipping", () => {
   const done = new Date("2026-12-01T11:30:00Z");
   assert.equal(dueTime(order(), done, utc).toISOString(), "2026-12-02T11:30:00.000Z");
   assert.equal(dueTime(order({ requiresShipping: true }), done, utc).toISOString(), "2026-12-08T11:30:00.000Z");
+});
+
+test("online orders are asked 21 days after the purchase", () => {
+  const web = order({ source: "web", requiresShipping: true, processedAt: "2026-12-01T11:30:00.000Z" });
+  // Shipped the next day: day 21 from the purchase, not from the shipping.
+  assert.equal(dueTime(web, new Date("2026-12-02T15:00:00Z"), utc).toISOString(), "2026-12-22T11:30:00.000Z");
+  // Bought late at night: day 21, moved to 10am.
+  const late = order({ source: "web", requiresShipping: true, processedAt: "2026-12-01T23:10:00.000Z" });
+  assert.equal(dueTime(late, new Date("2026-12-02T15:00:00Z"), utc).toISOString(), "2026-12-23T10:00:00.000Z");
+});
+
+test("an online pre-order that ships weeks later still gets a week to arrive", () => {
+  const preorder = order({ source: "web", requiresShipping: true, processedAt: "2026-12-01T11:30:00.000Z" });
+  const shipped = new Date("2027-02-10T12:00:00Z");
+  assert.equal(dueTime(preorder, shipped, utc).toISOString(), "2027-02-17T12:00:00.000Z");
 });
 
 test("texts only go out between 10am and 6pm", () => {
@@ -394,10 +429,15 @@ test("anything else is left for a person to read", () => {
 // ---- The texts -----------------------------------------------------------------------
 
 test("the texts name the shop, say how to stop, and follow the brand rules", () => {
-  const ask = askText({ firstName: "Dana", source: "pos" });
+  const ask = askText({ firstName: "Dana", channel: "instore" });
+  const online = askText({ firstName: "Dana", channel: "online" });
+  assert.match(online, /^Hi Dana, it's Smith Creek Cycle, following up on your online order\./);
+  assert.match(online, /STOP/);
+  assert.ok(online.length <= 160, `online question is ${online.length} characters`);
   const all = [
     ask,
-    askText({ firstName: null, source: "web" }),
+    online,
+    askText({ firstName: null, channel: "online" }),
     tenText({ firstName: "Dana", reviewUrl: config.reviewUrl }),
     lowText({ firstName: "Dana", reviewUrl: config.reviewUrl, includeReviewLink: false }),
     lowText({ firstName: null, reviewUrl: config.reviewUrl, includeReviewLink: true }),
@@ -724,7 +764,8 @@ test("if the follow-up text fails, the score is kept and staff are told to reach
 
 test("a reply is still handled after the switch is turned off", async () => {
   const world = await askedWorld();
-  await world.feedback.saveSettings({ enabled: false });
+  await world.feedback.saveSettings({ channel: "instore", enabled: false });
+  await world.feedback.saveSettings({ channel: "online", enabled: false });
   assert.equal((await world.feedback.handleInbound({ from: DANA, body: "4", messageSid: "SMin1" })).outcome, "followup");
 });
 
@@ -732,7 +773,7 @@ test("a reply is still handled after the switch is turned off", async () => {
 
 test("turning it on starts the clock: earlier orders stay out, later ones come in", async () => {
   const world = makeWorld({ enabledAt: null });
-  await world.feedback.saveSettings({ enabled: true });
+  await world.feedback.saveSettings({ channel: "instore", enabled: true });
   assert.equal((await world.feedback.considerOrder(ORDER)).reason, "before_switch_on");
   const later = order({
     id: "gid://shopify/Order/1004",
@@ -746,10 +787,10 @@ test("turning it on starts the clock: earlier orders stay out, later ones come i
 
 test("saving while already on doesn't move the start of the clock", async () => {
   const world = makeWorld();
-  const before = (await world.feedback.getSettings()).enabledAt;
+  const before = (await world.feedback.getSettings()).channels.instore.enabledAt;
   world.clock += days(1);
-  const after = await world.feedback.saveSettings({ enabled: true, reviewAsk: "everyone" });
-  assert.equal(after.enabledAt, before);
+  const after = await world.feedback.saveSettings({ channel: "instore", enabled: true, reviewAsk: "everyone" });
+  assert.equal(after.channels.instore.enabledAt, before);
   assert.equal(after.reviewAsk, "everyone");
 });
 
@@ -762,12 +803,92 @@ test("the summary adds up what happened", async () => {
   const world = await askedWorld();
   await world.feedback.handleInbound({ from: DANA, body: "8", messageSid: "SMin1" });
   const s = await world.feedback.summary();
-  assert.equal(s.settings.enabled, true);
+  assert.equal(s.settings.channels.instore.enabled, true);
+  const n = s.numbers.instore;
   assert.deepEqual(
-    { asked: s.numbers.asked, replied: s.numbers.replied, average: s.numbers.average, followups: s.numbers.followups },
+    { asked: n.asked, replied: n.replied, average: n.average, followups: n.followups },
     { asked: 1, replied: 1, average: 8, followups: 1 },
   );
-  assert.match(s.texts.ask, /Smith Creek Cycle/);
+  // A till sale's answer counts for the in-store automation only.
+  assert.deepEqual({ asked: s.numbers.online.asked, replied: s.numbers.online.replied }, { asked: 0, replied: 0 });
+  assert.match(s.texts.ask.instore, /thanks for coming in/);
+  assert.match(s.texts.ask.online, /online order/);
+});
+
+// ---- Two automations --------------------------------------------------------------------
+
+const WEB = "gid://shopify/Order/3001";
+function webOrder(overrides = {}) {
+  return order({
+    id: WEB,
+    name: "#20060",
+    source: "web",
+    requiresShipping: true,
+    processedAt: new Date(NOON_ISH - days(21) - hours(1)).toISOString(),
+    fulfilledAt: new Date(NOON_ISH - days(20)).toISOString(),
+    ...overrides,
+  });
+}
+
+test("an online order is asked three weeks after the purchase, with its own wording", async () => {
+  const world = makeWorld({ orders: [webOrder()], enabledAt: NOON_ISH - days(40) });
+  // Queued when it shipped, 20 days ago in this story.
+  world.clock = NOON_ISH - days(20) + hours(1);
+  assert.equal((await world.feedback.considerOrder(WEB)).outcome, "queued");
+  world.clock = NOON_ISH - days(8);
+  await world.feedback.runDue();
+  assert.equal(world.sent.length, 0, "a week after shipping is still too soon online");
+  // Day 21: it goes, even though the order was completed almost three weeks ago.
+  world.clock = NOON_ISH;
+  assert.deepEqual(await world.feedback.runDue(), { asked: 1, skipped: 0, failed: 0, held: 0 });
+  assert.match(world.sent[0].body, /^Hi Dana, it's Smith Creek Cycle, following up on your online order\./);
+});
+
+test("each automation has its own switch", async () => {
+  const till = order();
+  const world = makeWorld({ orders: [till, webOrder()], onlineEnabledAt: null });
+  let s = await world.feedback.getSettings();
+  assert.deepEqual([s.channels.instore.enabled, s.channels.online.enabled, s.enabled], [true, false, true]);
+  assert.deepEqual(await world.feedback.considerOrder(WEB), { outcome: "off" });
+  assert.equal((await world.feedback.considerOrder(ORDER)).outcome, "queued");
+  await world.feedback.sweep();
+  assert.equal(world.rows.length, 1, "the sweep leaves the switched-off automation's orders alone too");
+
+  // Online on, in store off: the other way round.
+  await world.feedback.saveSettings({ channel: "online", enabled: true });
+  await world.feedback.saveSettings({ channel: "instore", enabled: false });
+  s = await world.feedback.getSettings();
+  assert.deepEqual([s.channels.instore.enabled, s.channels.online.enabled], [false, true]);
+});
+
+test("switching an automation on only starts its own clock", async () => {
+  const world = makeWorld({ orders: [webOrder()], enabledAt: NOON_ISH - days(40), onlineEnabledAt: null });
+  world.clock = NOON_ISH;
+  await world.feedback.saveSettings({ channel: "online", enabled: true });
+  // The in-store automation has been on for weeks; this web order shipped
+  // before online was switched on, so it stays out.
+  assert.equal((await world.feedback.considerOrder(WEB)).reason, "before_switch_on");
+});
+
+test("an automation switched off while a text was waiting doesn't send it", async () => {
+  const world = makeWorld();
+  await world.feedback.considerOrder(ORDER);
+  await world.feedback.saveSettings({ channel: "instore", enabled: false });
+  // Online is still on, so the queue is still being worked.
+  assert.deepEqual(await world.feedback.runDue(), { asked: 0, skipped: 1, failed: 0, held: 0 });
+  assert.equal(world.rows[0].detail, "switched_off");
+  assert.equal(world.sent.length, 0);
+});
+
+test("the old single switch still counts for an automation whose own switch was never touched", async () => {
+  const world = makeWorld({ enabledAt: null });
+  world.settings.set("feedback_enabled", { value: "on", updated_at: new Date(NOON_ISH - days(10)) });
+  let s = await world.feedback.getSettings();
+  assert.deepEqual([s.channels.instore.enabled, s.channels.online.enabled], [true, true]);
+  await world.feedback.saveSettings({ channel: "online", enabled: false });
+  s = await world.feedback.getSettings();
+  assert.deepEqual([s.channels.instore.enabled, s.channels.online.enabled], [true, false]);
+  assert.equal(s.channels.instore.enabledAt, new Date(NOON_ISH - days(10)).toISOString());
 });
 
 // ---- The webhook's first filter ---------------------------------------------------------

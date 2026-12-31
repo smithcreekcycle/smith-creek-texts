@@ -47,7 +47,11 @@ const schemas = {
   name: z.object({ name: z.string().trim().min(1).max(40) }),
   reply: z.object({ title: z.string().trim().min(1).max(60), body: z.string().trim().min(1).max(1000) }),
   id: z.object({ id: z.coerce.number().int().positive() }),
-  feedback: z.object({ enabled: z.enum(["on", "off"]), reviewAsk: z.enum(["tens", "everyone"]) }),
+  // One form per automation (channel + enabled) and one for the review link.
+  feedback: z.union([
+    z.object({ channel: z.enum(["instore", "online"]), enabled: z.enum(["on", "off"]) }),
+    z.object({ reviewAsk: z.enum(["tens", "everyone"]) }),
+  ]),
 };
 
 function createInboxRouter({ db, inbox, twilioMessages, client, feedback = null }) {
@@ -118,7 +122,7 @@ function createInboxRouter({ db, inbox, twilioMessages, client, feedback = null 
     }),
   );
 
-  // The feedback loop's switch, and who is sent the Google review link.
+  // The two feedback switches, and who is sent the Google review link.
   router.post(
     "/automations/feedback",
     ...staffOnly,
@@ -127,16 +131,19 @@ function createInboxRouter({ db, inbox, twilioMessages, client, feedback = null 
     asyncHandler(async (req, res) => {
       const parsed = schemas.feedback.safeParse(req.body || {});
       if (!feedback || !parsed.success) return res.redirect("/automations?notice=invalid");
-      const before = await feedback.getSettings();
-      const after = await feedback.saveSettings({
-        enabled: parsed.data.enabled === "on",
-        reviewAsk: parsed.data.reviewAsk,
-      });
-      if (before.enabled !== after.enabled) {
-        const { staffName } = await currentStaff(req);
-        console.log("[automations] purchase feedback switched", { on: after.enabled, by: staffName });
+      const d = parsed.data;
+      if (!d.channel) {
+        await feedback.saveSettings({ reviewAsk: d.reviewAsk });
+        return res.redirect("/automations?notice=review_saved");
       }
-      res.redirect(`/automations?notice=${after.enabled ? "feedback_on" : "feedback_off"}`);
+      const before = await feedback.getSettings();
+      const after = await feedback.saveSettings({ channel: d.channel, enabled: d.enabled === "on" });
+      const on = after.channels[d.channel].enabled;
+      if (before.channels[d.channel].enabled !== on) {
+        const { staffName } = await currentStaff(req);
+        console.log("[automations] purchase feedback switched", { automation: d.channel, on, by: staffName });
+      }
+      res.redirect(`/automations?notice=${d.channel}_${on ? "on" : "off"}`);
     }),
   );
 

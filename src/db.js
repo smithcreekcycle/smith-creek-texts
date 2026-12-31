@@ -712,9 +712,9 @@ async function hasStaffTextSince(phone, since) {
 async function getFeedbackCounts({ days }) {
   if (!pool) return [];
   const { rows } = await pool.query(
-    `SELECT state, detail, count(*)::int AS n, avg(score)::float AS avg_score
+    `SELECT state, detail, source, count(*)::int AS n, avg(score)::float AS avg_score
      FROM feedback_requests WHERE created_at > now() - make_interval(days => $1)
-     GROUP BY state, detail`,
+     GROUP BY state, detail, source`,
     [days],
   );
   return rows;
@@ -723,7 +723,7 @@ async function getFeedbackCounts({ days }) {
 async function getRecentFeedback({ limit = 25 } = {}) {
   if (!pool) return [];
   const { rows } = await pool.query(
-    `SELECT order_name, customer_name, phone, total_cents, state, detail, score, due_at, asked_at, replied_at
+    `SELECT order_name, customer_name, phone, total_cents, source, state, detail, score, due_at, asked_at, replied_at
      FROM feedback_requests ORDER BY COALESCE(replied_at, asked_at, created_at) DESC LIMIT $1`,
     [limit],
   );

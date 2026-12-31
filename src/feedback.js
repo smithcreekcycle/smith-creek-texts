@@ -1,8 +1,15 @@
 // The purchase feedback loop.
 //
+// Two automations that share everything but their timing and their switch:
+//
+//   In store (the till, and quotes paid as draft orders): asked the day
+//     after the order is handed over.
+//   Online (the website): asked 21 days after the purchase, and never
+//     before the order has had a week to arrive.
+//
 //   A customer's order over $300 is paid and handed over or shipped
-//     -> a day later (a week for shipped orders) they get one text asking
-//        how happy they were, 1 to 10
+//     -> when its automation says so, they get one text asking how happy
+//        they were, 1 to 10
 //     -> they reply 10: they're thanked and asked for a Google review
 //     -> they reply 1 to 9: they're asked what would have made it a 10,
 //        and the conversation is flagged in the inbox for staff to follow up
@@ -10,9 +17,9 @@
 // Texting someone who didn't expect it costs more than a missed survey, so
 // every rule here leans toward not sending:
 //
-//   - Off until someone switches it on (Automatic texts page), and only
-//     orders completed after that moment count. Turning it on never
-//     reaches back into old orders.
+//   - Each automation is off until someone switches it on (Automatic texts
+//     page), and only orders completed after that moment count. Turning
+//     one on never reaches back into old orders.
 //   - Only customers with a text opt-in on record (the staff process: a
 //     "SMS consent: YES" note in Shopify, or consent recorded in this app).
 //     A number that only texted the shop first does not count.
@@ -32,7 +39,11 @@
 const { normalizePhone, maskPhone } = require("./phone");
 const { formatDollars } = require("./money");
 
-const SETTING_ENABLED = "feedback_enabled";
+// The first version had one switch for everything. It is still read, as
+// the answer for an automation whose own switch has never been touched.
+const SETTING_ENABLED_LEGACY = "feedback_enabled";
+const SETTING_ENABLED = { instore: "feedback_enabled_instore", online: "feedback_enabled_online" };
+const CHANNELS = ["instore", "online"];
 const SETTING_REVIEW_ASK = "feedback_review_ask";
 const REVIEW_ASK_MODES = ["tens", "everyone"];
 
@@ -68,9 +79,14 @@ function loadConfig() {
   return {
     // Strictly more than this, on what the customer actually ended up paying.
     minTotalCents: intFromEnv("FEEDBACK_MIN_TOTAL_CENTS", 30000, { min: 100 }),
-    // How long after the order is complete to ask.
+    // How long after an order is handed over to ask...
     pickupDelayHours: intFromEnv("FEEDBACK_DELAY_HOURS_PICKUP", 24, { max: 24 * 30 }),
+    // ...or after it ships, so it has arrived before anyone is asked.
     shippedDelayHours: intFromEnv("FEEDBACK_DELAY_HOURS_SHIPPED", 24 * 7, { max: 24 * 30 }),
+    // Online orders: this long after the purchase itself.
+    onlineDelayDays: intFromEnv("FEEDBACK_DELAY_DAYS_ONLINE", 21, { max: 120 }),
+    // Which automation an order belongs to, by where it was placed.
+    onlineSources: listFromEnv("FEEDBACK_ONLINE_SOURCES", ["web"]),
     // Texts only go out between these hours, shop time. The server's copy
     // of the time zone database decides what "shop time" is; one that
     // predates B.C. dropping the November clock change runs an hour late
@@ -81,9 +97,8 @@ function loadConfig() {
     cooldownDays: intFromEnv("FEEDBACK_COOLDOWN_DAYS", 90, { max: 3650 }),
     dailyCap: intFromEnv("FEEDBACK_DAILY_CAP", 25, { max: 500 }),
     replyWindowDays: intFromEnv("FEEDBACK_REPLY_WINDOW_DAYS", 7, { min: 1, max: 60 }),
-    // An order completed longer ago than this is never asked about.
-    maxAgeDays: intFromEnv("FEEDBACK_MAX_ORDER_AGE_DAYS", 21, { min: 1, max: 365 }),
-    // A due text this late is dropped rather than sent.
+    // A due text this late is dropped rather than sent, and an order whose
+    // text would already be this late is never queued.
     lateDays: intFromEnv("FEEDBACK_LATE_DAYS", 5, { min: 1, max: 60 }),
     // Where the order was placed: the till, the website, a quote paid as a
     // draft order. Anything created by another app (imports, returns apps)
@@ -99,15 +114,26 @@ function loadConfig() {
 
 // ---- Pure rules ----------------------------------------------------------------
 
+// Which automation an order belongs to: "online" for the website,
+// "instore" for everything else this loop accepts, null for a source it
+// doesn't.
+function channelOf(source, config) {
+  const s = String(source || "").toLowerCase();
+  if (!s || !config.sources.includes(s)) return null;
+  return config.onlineSources.includes(s) ? "online" : "instore";
+}
+
 // Is this an order whose buyer should be asked? Says nothing about the
-// customer's consent - that is checked when the text is about to go out.
+// customer's consent - that is checked when the text is about to go out -
+// or about whether it's too late to ask, which depends on when the text
+// would be due (see considerOrder).
 //
 // Returns one of
 //   { decision: "no", reason }            never ask about this order
 //   { decision: "wait", reason }          not yet; look again when it changes
 //   { decision: "skip", reason }          a real purchase we can't text about (worth counting)
 //   { decision: "ask", completedAt }      queue it
-function assessOrder(order, config, { enabledAt, now }) {
+function assessOrder(order, config, { enabledAt }) {
   if (!order) return { decision: "no", reason: "not_found" };
   if (order.test) return { decision: "no", reason: "test_order" };
   if (order.cancelled) return { decision: "no", reason: "cancelled" };
@@ -128,9 +154,6 @@ function assessOrder(order, config, { enabledAt, now }) {
   // Nothing from before the switch was turned on.
   if (!enabledAt || completedAt.getTime() < new Date(enabledAt).getTime()) {
     return { decision: "no", reason: "before_switch_on" };
-  }
-  if (now.getTime() - completedAt.getTime() > config.maxAgeDays * 86_400_000) {
-    return { decision: "no", reason: "too_old" };
   }
   if (!order.customer) return { decision: "skip", reason: "no_customer" };
   if (!order.customer.phone) return { decision: "skip", reason: "no_phone" };
@@ -162,9 +185,16 @@ function moveIntoSendWindow(date, config) {
   return new Date(date.getTime() + hoursAhead * 3_600_000 - minute * 60_000);
 }
 
+// When to ask. In store: the day after it's handed over (a week after it
+// ships, for a till sale that was shipped). Online: 21 days after the
+// purchase - but a pre-order that ships late still gets its week to arrive.
 function dueTime(order, completedAt, config) {
   const delayHours = order.requiresShipping ? config.shippedDelayHours : config.pickupDelayHours;
-  return moveIntoSendWindow(new Date(completedAt.getTime() + delayHours * 3_600_000), config);
+  let due = completedAt.getTime() + delayHours * 3_600_000;
+  if (channelOf(order.source, config) === "online" && order.processedAt) {
+    due = Math.max(due, new Date(order.processedAt).getTime() + config.onlineDelayDays * 86_400_000);
+  }
+  return moveIntoSendWindow(new Date(due), config);
 }
 
 // Reads a 1-10 score out of a reply. Deliberately narrow: a short message
@@ -221,9 +251,10 @@ function firstNameOf(customerName) {
   return /^[\p{L}][\p{L}'-]{1,24}$/u.test(first) ? first : null;
 }
 
-function askText({ firstName, source }) {
+function askText({ firstName, channel }) {
   const hello = firstName ? `Hi ${firstName}, it's Smith Creek Cycle` : "Hi, it's Smith Creek Cycle";
-  const opener = source === "web" ? "hope your order landed in good shape" : "thanks for coming in";
+  // Online customers hear from us three weeks on; in store, the next day.
+  const opener = channel === "online" ? "following up on your online order" : "thanks for coming in";
   return `${hello}, ${opener}. On a scale of 1 to 10, how happy were you with us? Reply with a number, or STOP to opt out.`;
 }
 
@@ -252,23 +283,37 @@ function createFeedback({
 }) {
   const statusCallback = baseUrl ? `${baseUrl}/webhooks/twilio-status` : undefined;
 
+  // { channels: { instore: { enabled, enabledAt }, online: {...} }, enabled, reviewAsk }
+  // `enabled` at the top is "either automation is on".
   async function getSettings() {
-    const [enabled, reviewAsk] = await Promise.all([db.getSetting(SETTING_ENABLED), db.getSetting(SETTING_REVIEW_ASK)]);
-    const on = Boolean(enabled && enabled.value === "on");
+    const [legacy, instore, online, reviewAsk] = await Promise.all([
+      db.getSetting(SETTING_ENABLED_LEGACY),
+      db.getSetting(SETTING_ENABLED.instore),
+      db.getSetting(SETTING_ENABLED.online),
+      db.getSetting(SETTING_REVIEW_ASK),
+    ]);
+    const read = (own) => {
+      const row = own || legacy;
+      const on = Boolean(row && row.value === "on");
+      return { enabled: on, enabledAt: on ? new Date(row.updated_at).toISOString() : null };
+    };
+    const channels = { instore: read(instore), online: read(online) };
     return {
-      enabled: on,
-      enabledAt: on ? new Date(enabled.updated_at).toISOString() : null,
+      channels,
+      enabled: channels.instore.enabled || channels.online.enabled,
       reviewAsk: reviewAsk && REVIEW_ASK_MODES.includes(reviewAsk.value) ? reviewAsk.value : "tens",
     };
   }
 
-  // Flipping the switch on stamps the moment; only orders completed after
-  // it are ever asked about. Saving "on" while already on leaves that
-  // moment where it was.
-  async function saveSettings({ enabled, reviewAsk }) {
-    if (typeof enabled === "boolean") {
+  // Flipping a switch on stamps the moment; only orders completed after it
+  // are ever asked about. Saving "on" while already on leaves that moment
+  // where it was.
+  async function saveSettings({ channel, enabled, reviewAsk }) {
+    if (CHANNELS.includes(channel) && typeof enabled === "boolean") {
       const current = await getSettings();
-      if (enabled !== current.enabled) await db.setSetting(SETTING_ENABLED, enabled ? "on" : "off");
+      if (enabled !== current.channels[channel].enabled) {
+        await db.setSetting(SETTING_ENABLED[channel], enabled ? "on" : "off");
+      }
     }
     if (REVIEW_ASK_MODES.includes(reviewAsk)) await db.setSetting(SETTING_REVIEW_ASK, reviewAsk);
     return getSettings();
@@ -283,10 +328,15 @@ function createFeedback({
     const knownId = typeof orderOrId === "string" ? orderOrId : orderOrId && orderOrId.id;
     if (knownId && (await db.getFeedbackRequest(knownId))) return { outcome: "known" };
     const order = typeof orderOrId === "string" ? await orders.getOrder(orderOrId) : orderOrId;
-    const verdict = assessOrder(order, config, { enabledAt: s.enabledAt, now: now() });
+    const channel = order ? channelOf(order.source, config) : null;
+    // An order for the automation that's switched off is simply not ours.
+    if (channel && !s.channels[channel].enabled) return { outcome: "off" };
+    const enabledAt = channel ? s.channels[channel].enabledAt : null;
+    const verdict = assessOrder(order, config, { enabledAt });
     if (verdict.decision === "no" || verdict.decision === "wait") {
       return { outcome: verdict.decision, reason: verdict.reason };
     }
+
     const row = {
       orderId: order.id,
       orderName: order.name,
@@ -299,7 +349,11 @@ function createFeedback({
       const created = await db.addFeedbackRequest({ ...row, state: "skipped", detail: verdict.reason });
       return { outcome: created ? "skipped" : "known", reason: verdict.reason };
     }
+    // Found so long after the fact that its text would be dropped anyway.
     const dueAt = dueTime(order, verdict.completedAt, config);
+    if (now().getTime() - dueAt.getTime() > config.lateDays * 86_400_000) {
+      return { outcome: "no", reason: "too_old" };
+    }
     const created = await db.addFeedbackRequest({ ...row, state: "pending", dueAt });
     if (created) logger.log("[feedback] queued", { order: order.name, dueAt: dueAt.toISOString() });
     return { outcome: created ? "queued" : "known", dueAt };
@@ -309,7 +363,11 @@ function createFeedback({
   // data. Returns { ok: true, order } or { ok: false, state, detail }.
   async function checkBeforeAsking(row, settings) {
     const order = await orders.getOrder(row.shopify_order_id);
-    const verdict = assessOrder(order, config, { enabledAt: settings.enabledAt, now: now() });
+    const channel = order ? channelOf(order.source, config) : null;
+    // Its automation was switched off while it waited: off means off.
+    if (channel && !settings.channels[channel].enabled) return { ok: false, state: "skipped", detail: "switched_off" };
+    const enabledAt = channel ? settings.channels[channel].enabledAt : null;
+    const verdict = assessOrder(order, config, { enabledAt });
     if (verdict.decision !== "ask") return { ok: false, state: "skipped", detail: verdict.reason };
     // The customer's number may have changed since the order was queued.
     const phone = order.customer.phone;
@@ -333,7 +391,7 @@ function createFeedback({
     if (lastAsked && now().getTime() - new Date(lastAsked).getTime() < config.cooldownDays * 86_400_000) {
       return { ok: false, state: "skipped", detail: "asked_recently" };
     }
-    return { ok: true, order };
+    return { ok: true, order, channel };
   }
 
   // Sends whatever is due. Called on a timer; never throws.
@@ -377,7 +435,7 @@ function createFeedback({
 
         const body = askText({
           firstName: firstNameOf(check.order.customer.firstName),
-          source: check.order.source,
+          channel: check.channel,
         });
         let sent;
         try {
@@ -423,8 +481,12 @@ function createFeedback({
       result.expired = await db.expireFeedbackAsks({ withinDays: config.replyWindowDays });
       const settings = await getSettings();
       if (!settings.enabled) return result;
-      // No further back than the switch-on moment, and never more than 3 days.
-      const since = new Date(Math.max(new Date(settings.enabledAt).getTime(), now().getTime() - 3 * 86_400_000));
+      // No further back than the earliest switch-on moment, and never more
+      // than 3 days.
+      const switchedOn = CHANNELS.filter((c) => settings.channels[c].enabled).map((c) =>
+        new Date(settings.channels[c].enabledAt).getTime(),
+      );
+      const since = new Date(Math.max(Math.min(...switchedOn), now().getTime() - 3 * 86_400_000));
       const recent = await orders.listRecentlyChanged({ since });
       for (const order of recent) {
         result.looked += 1;
@@ -517,19 +579,37 @@ function createFeedback({
       db.getFeedbackCounts({ days }),
       db.getRecentFeedback({ limit: 25 }),
     ]);
-    const total = (pick) => counts.filter(pick).reduce((sum, r) => sum + r.n, 0);
-    const scored = counts.filter((r) => r.state === "promoter" || r.state === "followup");
-    const scoredCount = scored.reduce((sum, r) => sum + r.n, 0);
-    const scoreSum = scored.reduce((sum, r) => sum + (r.avg_score || 0) * r.n, 0);
-    const tens = total((r) => r.state === "promoter");
-    const asked = total((r) => ["asked", "promoter", "followup", "no_reply", "opted_out"].includes(r.state));
+    // The same set of numbers for each automation.
+    function numbersFor(channel) {
+      const mine = counts.filter((r) => channelOf(r.source, config) === channel);
+      const total = (pick) => mine.filter(pick).reduce((sum, r) => sum + r.n, 0);
+      const scored = mine.filter((r) => r.state === "promoter" || r.state === "followup");
+      const scoredCount = scored.reduce((sum, r) => sum + r.n, 0);
+      const scoreSum = scored.reduce((sum, r) => sum + (r.avg_score || 0) * r.n, 0);
+      return {
+        waiting: total((r) => r.state === "pending" || r.state === "sending"),
+        asked: total((r) => ["asked", "promoter", "followup", "no_reply", "opted_out"].includes(r.state)),
+        replied: scoredCount,
+        average: scoredCount ? Math.round((scoreSum / scoredCount) * 10) / 10 : null,
+        tens: total((r) => r.state === "promoter"),
+        followups: total((r) => r.state === "followup"),
+        noReply: total((r) => r.state === "no_reply"),
+        noOptIn: total((r) => r.state === "skipped" && r.detail === "no_opt_in"),
+        noPhone: total((r) => r.state === "skipped" && (r.detail === "no_phone" || r.detail === "no_customer")),
+        failed: total((r) => r.state === "failed"),
+      };
+    }
     return {
       settings,
       days,
       reviewUrl: config.reviewUrl,
       thresholdCents: config.minTotalCents,
+      onlineDelayDays: config.onlineDelayDays,
       texts: {
-        ask: askText({ firstName: "Dana", source: "pos" }),
+        ask: {
+          instore: askText({ firstName: "Dana", channel: "instore" }),
+          online: askText({ firstName: "Dana", channel: "online" }),
+        },
         ten: tenText({ firstName: "Dana", reviewUrl: config.reviewUrl }),
         low: lowText({
           firstName: "Dana",
@@ -537,21 +617,11 @@ function createFeedback({
           includeReviewLink: settings.reviewAsk === "everyone",
         }),
       },
-      numbers: {
-        waiting: total((r) => r.state === "pending" || r.state === "sending"),
-        asked,
-        replied: scoredCount,
-        average: scoredCount ? Math.round((scoreSum / scoredCount) * 10) / 10 : null,
-        tens,
-        followups: total((r) => r.state === "followup"),
-        noReply: total((r) => r.state === "no_reply"),
-        noOptIn: total((r) => r.state === "skipped" && r.detail === "no_opt_in"),
-        noPhone: total((r) => r.state === "skipped" && (r.detail === "no_phone" || r.detail === "no_customer")),
-        failed: total((r) => r.state === "failed"),
-      },
+      numbers: { instore: numbersFor("instore"), online: numbersFor("online") },
       recent: recent.map((r) => ({
         order: r.order_name,
         customer: r.customer_name,
+        channel: channelOf(r.source, config),
         totalCents: r.total_cents,
         state: r.state,
         detail: r.detail,
@@ -568,6 +638,7 @@ module.exports = {
   createFeedback,
   loadConfig,
   assessOrder,
+  channelOf,
   dueTime,
   inSendWindow,
   moveIntoSendWindow,
