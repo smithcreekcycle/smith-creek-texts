@@ -22,8 +22,16 @@ Twilio (texts and voicemail), Shopify (customers and orders), Hubtiger
   extension lives in `pos-app/`; see `pos-app/README.md` to redeploy it.
 - **Settings** - saved replies, the team names staff send as, and the
   switch that points incoming texts at this app.
-- **Workshop and automatic texts** - shown as not connected: Hubtiger has
-  no API this app can use yet.
+- **Purchase feedback** - after a paid order over $300 is picked up or
+  shipped, the customer gets one text asking how happy they were, 1 to 10.
+  A 10 is thanked and sent the Google review link. A 1 to 9 is asked what
+  would have made it a 10, and the conversation sits under Needs reply,
+  tagged with the score, until someone marks it done. Off until it's
+  switched on from the Automatic texts page, which also shows the numbers.
+  Only customers with a text opt-in on file are texted; see
+  [Purchase feedback](#purchase-feedback) below.
+- **Workshop** - shown as not connected: Hubtiger has no API this app can
+  use yet.
 - **Text a payment link** - staff enter a phone number and an amount; the
   customer gets a text with a link to a hosted invoice page.
 - **Deposits on the customer's account** - a deposit is held as Shopify
@@ -57,6 +65,8 @@ Twilio (texts and voicemail), Shopify (customers and orders), Hubtiger
 | `src/twilioMessages.js` | Reading and sending texts through Twilio, photo and voicemail fetches, incoming-text routing |
 | `src/shopifyCustomers.js` | Customer names, the customer panel and customer search from Shopify |
 | `src/routes/inbox.js` | Inbox, Workshop, Automatic texts and Settings pages, `/api/inbox/*`, public `/m/<token>` photos |
+| `src/feedback.js` | The purchase feedback loop: which orders earn a question, who may be texted and when, and what each answer triggers |
+| `src/shopifyFeedbackOrders.js` | The order details the feedback loop reads from Shopify |
 | `src/appViews.js`, `public/` | The app frame and pages; the inbox screen is drawn in the browser by `public/inbox.js` |
 | `src/routes/pos.js`, `src/posAuth.js` | The API behind the POS extension and its token check |
 | `pos-app/extensions/texts/` | The Shopify POS extension (tile, inbox, Text customer) |
@@ -146,3 +156,46 @@ Tests use Node's built-in runner. `test/deposits.test.js`,
 `test/storeCredit.test.js`, `test/shopify.test.js` and
 `test/helcimPayments.test.js` cover the money path with no network or
 database.
+
+## Purchase feedback
+
+The rules live in `src/feedback.js`; this is what they add up to.
+
+**Which orders.** Paid, fully fulfilled, over $300 on what the customer
+ended up paying (after refunds), placed at the till, on the website or as a
+paid draft order. Left out: anything tagged `lightspeed-import` (the sales
+history import), orders created by other apps, test and cancelled orders,
+and any order with the Customer Deposit item on it. A pre-order isn't asked
+about until it ships.
+
+**Who is texted.** Only a customer with a text opt-in on record: a
+`SMS consent: YES` note on their Shopify profile, or consent recorded in
+this app. A customer who only texted the shop first has not opted in to
+this. A `NO` on the note, or a STOP, always wins. No one is asked more than
+once every 90 days.
+
+**When.** The day after an in-store order, a week after an online order
+ships, between 10am and 6pm shop time.
+
+**Answers.** A reply that is plainly a number from 1 to 10 is the score.
+Anything else is left in the Inbox for a person. Each score is written into
+the conversation as a team note.
+
+**Safety catches.** Switching it on only counts orders completed from that
+moment, so it can never reach back through old orders. At most 25 questions
+go out in any 24 hours. A text that may or may not have been sent is never
+sent again.
+
+Settings that can be changed with environment variables (all optional):
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `FEEDBACK_MIN_TOTAL_CENTS` | `30000` | Orders must be over this |
+| `FEEDBACK_DELAY_HOURS_PICKUP` | `24` | Wait after an in-store order |
+| `FEEDBACK_DELAY_HOURS_SHIPPED` | `168` | Wait after an online order ships |
+| `FEEDBACK_SEND_FROM_HOUR` / `FEEDBACK_SEND_UNTIL_HOUR` | `10` / `18` | Sending hours, shop time |
+| `FEEDBACK_COOLDOWN_DAYS` | `90` | Minimum gap between questions to one customer |
+| `FEEDBACK_DAILY_CAP` | `25` | Most questions sent in 24 hours |
+| `FEEDBACK_SOURCES` | `pos,web,shopify_draft_order` | Where an order must have been placed |
+| `FEEDBACK_EXCLUDE_TAGS` | `lightspeed-import,lightspeed-manual-entry` | Order tags that rule an order out |
+| `GOOGLE_REVIEW_URL` | the shop's Google review link | Where a 10 is sent |

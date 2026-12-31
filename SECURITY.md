@@ -172,6 +172,34 @@ Store sales channel.
   can't send the same one twice. A text more than 30 minutes late (the free
   Render instance was asleep) is marked missed rather than sent late.
 
+## Purchase feedback texts
+
+- **The only texts this app sends without a person pressing a button** (apart
+  from the consent confirmation). Everything about them is built to fail
+  toward not sending: off by default, opt-in customers only, one per
+  customer per 90 days, at most 25 in 24 hours, and nothing from before the
+  switch was turned on.
+- **A webhook can't make it text anyone.** A Shopify order webhook only
+  says "look at this order". The order is read from the Admin API, checked
+  against every rule, and queued at most once (a unique row per order). It
+  is read and checked again at the moment of sending.
+- **Imported history can't trigger it.** Orders tagged `lightspeed-import`
+  and orders created by any app other than POS, the online store or draft
+  orders are refused, and so is any order completed before the switch-on
+  moment or more than 21 days ago.
+- **A reply can't be replayed.** The score is recorded by a statement that
+  only succeeds once per question, so Twilio redelivering a webhook can't
+  send a second follow-up. Replies are only read on the signature-checked
+  Twilio route, and only a short message that is plainly one number from 1
+  to 10 counts.
+- **No double sends.** A question is claimed with a row lock before it is
+  sent. If the app stops mid-send, that question is marked failed rather
+  than tried again.
+- **The switch** is a staff-only, CSRF-protected form, and flipping it is
+  logged with the name of who did it.
+- **What's stored:** the order number, customer name, phone, order total,
+  the score and when. The reply text itself stays in Twilio.
+
 ## The Shopify POS "Texts" extension
 
 - **`/api/pos/*` is the only API that accepts cross-site requests**, and only

@@ -255,6 +255,37 @@ test("needs reply: last word from the customer, cleared by Mark done, back on a 
   assert.equal(list.conversations[0].needsReply, true);
 });
 
+test("a feedback follow-up stays under needs reply, tagged with the score, until marked done", async () => {
+  // The customer scored the shop 7; the automatic "what would have made it
+  // a 10?" went out after, so the last word in the thread is ours.
+  const world = makeWorld({
+    messages: [
+      msg({ sid: "1", inbound: false, body: "On a scale of 1 to 10...", minutesAgo: 30 }),
+      msg({ sid: "2", inbound: true, body: "7", minutesAgo: 10 }),
+      msg({ sid: "3", inbound: false, body: "What would have made it a 10?", minutesAgo: 9 }),
+    ],
+  });
+  let list = await world.inbox.listConversations();
+  assert.equal(list.conversations[0].needsReply, false, "an ordinary thread we answered last is not waiting");
+  assert.equal(list.conversations[0].flag, null);
+
+  world.states.set(DANA, { followup_at: new Date(clock - 9 * 60000), followup_label: "Feedback 7/10" });
+  list = await world.inbox.listConversations({ filter: "needs_reply" });
+  assert.equal(list.conversations.length, 1);
+  assert.equal(list.conversations[0].needsReply, true);
+  assert.equal(list.conversations[0].flag, "Feedback 7/10");
+  assert.equal(list.counts.needsReply, 1);
+  let thread = await world.inbox.getThread(DANA);
+  assert.equal(thread.followup.label, "Feedback 7/10");
+
+  await world.inbox.markDone(DANA);
+  list = await world.inbox.listConversations();
+  assert.equal(list.conversations[0].needsReply, false);
+  assert.equal(list.conversations[0].flag, null);
+  thread = await world.inbox.getThread(DANA);
+  assert.equal(thread.followup, null);
+});
+
 test("replying clears needs reply; an opted-out customer never shows as needing one", async () => {
   const world = makeWorld({ messages: [msg({ sid: "1", inbound: true, body: "Is it ready?", minutesAgo: 10 })] });
   await world.inbox.sendText({ phone: DANA, body: "Yes, come by!", staffName: "Brian" });

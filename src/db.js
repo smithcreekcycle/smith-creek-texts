@@ -197,6 +197,45 @@ async function initSchema() {
       recorded_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )
   `);
+  // ---- Purchase feedback -----------------------------------------------------
+  // One row per Shopify order the feedback loop has taken on (see
+  // feedback.js): when to ask, whether we asked, and the score that came
+  // back. The customer's reply itself stays in Twilio like every other text.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS feedback_requests (
+      id SERIAL PRIMARY KEY,
+      shopify_order_id TEXT UNIQUE NOT NULL,
+      order_name TEXT,
+      customer_name TEXT,
+      phone TEXT,
+      total_cents INTEGER,
+      source TEXT,
+      state TEXT NOT NULL DEFAULT 'pending',
+      detail TEXT,
+      due_at TIMESTAMPTZ,
+      asked_at TIMESTAMPTZ,
+      ask_sid TEXT,
+      score INTEGER CHECK (score BETWEEN 1 AND 10),
+      replied_at TIMESTAMPTZ,
+      reply_sid TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS feedback_requests_due_idx ON feedback_requests (state, due_at)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS feedback_requests_phone_idx ON feedback_requests (phone, asked_at)`);
+  // A conversation staff should follow up on even though the customer isn't
+  // waiting on a reply (a feedback score under 10). Cleared by "Mark done".
+  await pool.query(`ALTER TABLE thread_status ADD COLUMN IF NOT EXISTS followup_at TIMESTAMPTZ`);
+  await pool.query(`ALTER TABLE thread_status ADD COLUMN IF NOT EXISTS followup_label TEXT`);
+  // Switches staff flip inside the app (see the Automatic texts page).
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+  `);
   // Single-use magic-link login tokens. Rows are cheap to accumulate; the
   // table stays tiny, so old ones aren't pruned.
   await pool.query(`
@@ -256,7 +295,8 @@ async function getResolvedAt(phoneNumber) {
 async function getThreadStates(phones) {
   if (!pool || phones.length === 0) return new Map();
   const { rows } = await pool.query(
-    `SELECT phone_number, resolved_at, last_read_at, assigned_to FROM thread_status WHERE phone_number = ANY($1::text[])`,
+    `SELECT phone_number, resolved_at, last_read_at, assigned_to, followup_at, followup_label
+     FROM thread_status WHERE phone_number = ANY($1::text[])`,
     [phones],
   );
   return new Map(rows.map((r) => [r.phone_number, r]));
@@ -478,6 +518,216 @@ async function getConsent(phone) {
     phone,
   ]);
   return rows[0] || null;
+}
+
+// ---- Purchase feedback ---------------------------------------------------------
+
+async function getSetting(key) {
+  if (!pool) return null;
+  const { rows } = await pool.query(`SELECT value, updated_at FROM app_settings WHERE key = $1`, [key]);
+  return rows[0] || null;
+}
+
+async function setSetting(key, value) {
+  if (!pool) return;
+  await pool.query(
+    `INSERT INTO app_settings (key, value) VALUES ($1, $2)
+     ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = now()`,
+    [key, String(value)],
+  );
+}
+
+// Flags a conversation for staff follow-up. It shows under "Needs reply"
+// until someone marks it done.
+async function setThreadFollowup(phone, label) {
+  if (!pool) return;
+  await pool.query(
+    `INSERT INTO thread_status (phone_number, followup_at, followup_label) VALUES ($1, now(), $2)
+     ON CONFLICT (phone_number) DO UPDATE SET followup_at = now(), followup_label = $2`,
+    [phone, label || null],
+  );
+}
+
+async function getFeedbackRequest(orderId) {
+  if (!pool) return null;
+  const { rows } = await pool.query(`SELECT * FROM feedback_requests WHERE shopify_order_id = $1`, [orderId]);
+  return rows[0] || null;
+}
+
+// Queues an order for a feedback text, or records why it won't get one.
+// The first decision about an order stands: a row that already exists is
+// never replaced, so no webhook replay can queue the same order twice.
+// Resolves to true when this call created the row.
+async function addFeedbackRequest({
+  orderId,
+  orderName,
+  customerName,
+  phone,
+  totalCents,
+  source,
+  state,
+  detail,
+  dueAt,
+}) {
+  if (!pool) return false;
+  const { rowCount } = await pool.query(
+    `INSERT INTO feedback_requests
+       (shopify_order_id, order_name, customer_name, phone, total_cents, source, state, detail, due_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+     ON CONFLICT (shopify_order_id) DO NOTHING`,
+    [
+      orderId,
+      orderName || null,
+      customerName || null,
+      phone || null,
+      totalCents,
+      source || null,
+      state,
+      detail || null,
+      dueAt || null,
+    ],
+  );
+  return rowCount > 0;
+}
+
+// Takes due requests off the queue, the same way scheduled texts are
+// claimed: the state moves out of 'pending' in the claiming statement, so
+// an overlapping timer or a second copy of the app can't text twice. A
+// request more than `lateDays` overdue (the switch was off, or the app was
+// asleep for days) is dropped: asking about a purchase weeks later reads as
+// a mistake.
+async function claimDueFeedbackRequests({ lateDays, limit = 10 }) {
+  if (!pool) return [];
+  await pool.query(
+    `UPDATE feedback_requests SET state = 'skipped', detail = 'too_late', updated_at = now()
+     WHERE state = 'pending' AND due_at < now() - make_interval(days => $1)`,
+    [lateDays],
+  );
+  // A request stuck in 'sending' means the app stopped mid-send. Whether
+  // the text went out is unknown, so it is never sent again.
+  await pool.query(
+    `UPDATE feedback_requests SET state = 'failed', detail = 'interrupted', updated_at = now()
+     WHERE state = 'sending' AND updated_at < now() - interval '15 minutes'`,
+  );
+  const { rows } = await pool.query(
+    `UPDATE feedback_requests SET state = 'sending', updated_at = now()
+     WHERE id IN (
+       SELECT id FROM feedback_requests WHERE state = 'pending' AND due_at <= now()
+       ORDER BY due_at LIMIT $1 FOR UPDATE SKIP LOCKED
+     )
+     RETURNING *`,
+    [limit],
+  );
+  return rows;
+}
+
+// Where a claimed request ended up: asked (with the text's id), skipped or
+// failed (with why), or back to pending for another day.
+async function finishFeedbackRequest(id, { state, detail = null, askSid = null, dueAt = null }) {
+  if (!pool) return;
+  await pool.query(
+    `UPDATE feedback_requests
+     SET state = $2::text, detail = $3::text, ask_sid = COALESCE($4::text, ask_sid),
+         due_at = COALESCE($5::timestamptz, due_at),
+         asked_at = CASE WHEN $2::text = 'asked' THEN now() ELSE asked_at END, updated_at = now()
+     WHERE id = $1 AND state = 'sending'`,
+    [id, state, detail, askSid, dueAt],
+  );
+}
+
+// The question this number is currently being asked, if any.
+async function getOpenFeedbackAsk(phone, { withinDays }) {
+  if (!pool) return null;
+  const { rows } = await pool.query(
+    `SELECT * FROM feedback_requests
+     WHERE phone = $1 AND state = 'asked' AND asked_at > now() - make_interval(days => $2)
+     ORDER BY asked_at DESC LIMIT 1`,
+    [phone, withinDays],
+  );
+  return rows[0] || null;
+}
+
+// Records the score. Only the first reply wins (the WHERE clause), so a
+// webhook Twilio delivers twice can't trigger two follow-up texts.
+// Resolves to true when this call recorded it.
+async function recordFeedbackScore(id, { score, replySid, state }) {
+  if (!pool) return false;
+  const { rowCount } = await pool.query(
+    `UPDATE feedback_requests
+     SET state = $2, score = $3, reply_sid = $4, replied_at = now(), updated_at = now()
+     WHERE id = $1 AND state = 'asked'`,
+    [id, state, score, replySid || null],
+  );
+  return rowCount > 0;
+}
+
+async function closeFeedbackRequest(id, { state, detail = null }) {
+  if (!pool) return;
+  await pool.query(
+    `UPDATE feedback_requests SET state = $2, detail = $3, updated_at = now() WHERE id = $1 AND state = 'asked'`,
+    [id, state, detail],
+  );
+}
+
+// Questions nobody answered stop waiting for an answer.
+async function expireFeedbackAsks({ withinDays }) {
+  if (!pool) return 0;
+  const { rowCount } = await pool.query(
+    `UPDATE feedback_requests SET state = 'no_reply', updated_at = now()
+     WHERE state = 'asked' AND asked_at < now() - make_interval(days => $1)`,
+    [withinDays],
+  );
+  return rowCount;
+}
+
+// When this number was last asked for feedback (any order).
+async function getLastFeedbackAskAt(phone) {
+  if (!pool) return null;
+  const { rows } = await pool.query(
+    `SELECT max(asked_at) AS last_at FROM feedback_requests WHERE phone = $1 AND asked_at IS NOT NULL`,
+    [phone],
+  );
+  return rows[0] && rows[0].last_at ? rows[0].last_at : null;
+}
+
+async function countFeedbackAsksSince(since) {
+  if (!pool) return 0;
+  const { rows } = await pool.query(`SELECT count(*)::int AS n FROM feedback_requests WHERE asked_at >= $1`, [since]);
+  return rows[0] ? rows[0].n : 0;
+}
+
+// Whether staff (or anything else in this app) texted the number after a
+// given moment - used to tell "8" the score from "8" the answer to a
+// question staff asked in the meantime.
+async function hasStaffTextSince(phone, since) {
+  if (!pool) return false;
+  const { rows } = await pool.query(
+    `SELECT 1 FROM message_meta
+     WHERE phone = $1 AND created_at > $2 AND kind NOT LIKE 'feedback%' LIMIT 1`,
+    [phone, since],
+  );
+  return rows.length > 0;
+}
+
+async function getFeedbackCounts({ days }) {
+  if (!pool) return [];
+  const { rows } = await pool.query(
+    `SELECT state, detail, count(*)::int AS n, avg(score)::float AS avg_score
+     FROM feedback_requests WHERE created_at > now() - make_interval(days => $1)
+     GROUP BY state, detail`,
+    [days],
+  );
+  return rows;
+}
+
+async function getRecentFeedback({ limit = 25 } = {}) {
+  if (!pool) return [];
+  const { rows } = await pool.query(
+    `SELECT order_name, customer_name, phone, total_cents, state, detail, score, due_at, asked_at, replied_at
+     FROM feedback_requests ORDER BY COALESCE(replied_at, asked_at, created_at) DESC LIMIT $1`,
+    [limit],
+  );
+  return rows;
 }
 
 // ---- Deposits: Stripe (dormant backup path, unchanged) -----------------------
@@ -875,6 +1125,22 @@ module.exports = {
   getMediaUpload,
   recordConsent,
   getConsent,
+  getSetting,
+  setSetting,
+  setThreadFollowup,
+  getFeedbackRequest,
+  addFeedbackRequest,
+  claimDueFeedbackRequests,
+  finishFeedbackRequest,
+  getOpenFeedbackAsk,
+  recordFeedbackScore,
+  closeFeedbackRequest,
+  expireFeedbackAsks,
+  getLastFeedbackAskAt,
+  countFeedbackAsksSince,
+  hasStaffTextSince,
+  getFeedbackCounts,
+  getRecentFeedback,
   createLoginToken,
   consumeLoginToken,
 };

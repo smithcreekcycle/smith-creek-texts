@@ -158,31 +158,147 @@ function workshopPage(shell) {
   });
 }
 
-function automationsPage(shell) {
-  return infoPage(shell, {
+// How each feedback request ended up, in words staff would use.
+function feedbackStateLabel(r) {
+  switch (r.state) {
+    case "pending":
+    case "sending":
+      return "Waiting to send";
+    case "asked":
+      return "Asked, no answer yet";
+    case "promoter":
+      return "10 - review link sent";
+    case "followup":
+      return "Follow up in the Inbox";
+    case "no_reply":
+      return "No answer";
+    case "opted_out":
+      return "Replied STOP";
+    case "failed":
+      return "Text didn't send";
+    case "skipped":
+      return (
+        {
+          no_opt_in: "Not texted: no text opt-in on file",
+          no_phone: "Not texted: no mobile number",
+          no_customer: "Not texted: no customer on the order",
+          said_no: "Not texted: said no to texts",
+          opted_out: "Not texted: replied STOP before",
+          asked_recently: "Not texted: asked recently",
+          too_late: "Not texted: too long after the order",
+          cancelled: "Not texted: order cancelled",
+          under_threshold: "Not texted: refunded below $300",
+          phone_changed: "Not texted: number changed",
+        }[r.detail] || "Not texted"
+      );
+    default:
+      return r.state;
+  }
+}
+
+function feedbackCard(shell, f) {
+  if (!f) {
+    return `<section class="card"><h2>Purchase feedback</h2><p class="muted">Couldn't load this right now. Refresh in a moment.</p></section>`;
+  }
+  const csrf = `<input type="hidden" name="_csrf" value="${escapeHtml(shell.csrfToken)}">`;
+  const on = f.settings.enabled;
+  const n = f.numbers;
+  const dollars = (cents) => (Number.isSafeInteger(cents) ? `$${(cents / 100).toFixed(2)}` : "");
+  const threshold = `$${Math.round(f.thresholdCents / 100)}`;
+  const stat = (label, value) => `<tr><td>${escapeHtml(label)}</td><td><strong>${escapeHtml(value)}</strong></td></tr>`;
+  const option = (value, label, current) =>
+    `<option value="${escapeHtml(value)}"${value === current ? " selected" : ""}>${escapeHtml(label)}</option>`;
+  const recent = f.recent
+    .map(
+      (r) => `<tr><td>${escapeHtml(r.order || "")}</td><td>${escapeHtml(r.customer || "")}</td><td>${escapeHtml(dollars(r.totalCents))}</td>
+<td>${r.score ? `${escapeHtml(r.score)}/10` : ""}</td><td>${escapeHtml(feedbackStateLabel(r))}</td></tr>`,
+    )
+    .join("");
+  return `<section class="card">
+<h2>Purchase feedback <span class="tag tag-${on ? "ok" : "off"}">${on ? "On" : "Off"}</span></h2>
+<p>After a paid order over ${escapeHtml(threshold)} is picked up or shipped, the customer gets one text asking how happy they were, 1 to 10. It goes out the next day for in-store orders and a week after shipping for online orders, between 10am and 6pm.</p>
+<p>A 10 gets a thank-you and the Google review link. A 1 to 9 is asked what would have made it a 10, and the conversation sits under Needs reply in the Inbox, tagged with the score, until someone marks it done.</p>
+<p class="muted">Only customers with a text opt-in on file are texted (a "SMS consent: YES" note in Shopify, or consent recorded in this app). No one is asked more than once every 90 days, imported Lightspeed sales and deposits are left out, and switching it on never reaches back to earlier orders.</p>
+<form method="POST" action="/automations/feedback" class="stack">
+${csrf}
+<label class="field">Feedback texts
+<select name="enabled">${option("off", "Off", on ? "on" : "off")}${option("on", "On", on ? "on" : "off")}</select></label>
+<label class="field">Who gets the Google review link
+<select name="reviewAsk">${option("tens", "Only customers who answer 10", f.settings.reviewAsk)}${option("everyone", "Everyone who answers", f.settings.reviewAsk)}</select></label>
+<button type="submit" class="btn btn-orange">Save</button>
+</form>
+<p class="muted">Google's review rules say a business shouldn't ask only its happy customers for reviews. "Everyone who answers" adds the link to the 1 to 9 text as well.</p>
+<h2>The texts</h2>
+<p><strong>The question:</strong> ${escapeHtml(f.texts.ask)}</p>
+<p><strong>They answer 10:</strong> ${escapeHtml(f.texts.ten)}</p>
+<p><strong>They answer 1 to 9:</strong> ${escapeHtml(f.texts.low)}</p>
+<h2>Last ${escapeHtml(f.days)} days</h2>
+<div class="table-wrap"><table class="table">
+${stat("Asked", n.asked)}
+${stat("Answered", n.replied)}
+${stat("Average score", n.average === null ? "No answers yet" : `${n.average} / 10`)}
+${stat("Answered 10", n.tens)}
+${stat("Answered 1 to 9 (follow-ups)", n.followups)}
+${stat("Waiting to send", n.waiting)}
+${stat("Not texted: no text opt-in on file", n.noOptIn)}
+${stat("Not texted: no mobile number on the order", n.noPhone)}
+${n.failed ? stat("Texts that didn't send", n.failed) : ""}
+</table></div>
+${
+  recent
+    ? `<h2>Latest</h2><div class="table-wrap"><table class="table">
+<tr><th>Order</th><th>Customer</th><th>Total</th><th>Score</th><th>Where it stands</th></tr>
+${recent}
+</table></div>`
+    : ""
+}
+</section>`;
+}
+
+function automationsPage(shell, { feedback = null, notice = null } = {}) {
+  const NOTICES = {
+    feedback_on: "Saved. Feedback texts are on for orders completed from now on.",
+    feedback_off: "Saved. Feedback texts are off.",
+    invalid: "That didn't look right. Check it and try again.",
+  };
+  const message = notice && Object.prototype.hasOwnProperty.call(NOTICES, notice) ? NOTICES[notice] : null;
+  const sections = [
+    {
+      title: "From Hubtiger",
+      tag: "Hubtiger sends these itself",
+      tagTone: "partial",
+      items: [
+        "Booking confirmed, checked in, quote ready, waiting on a part, ready for pickup: Hubtiger's own automatic texts keep working as they do now. Their replies arrive in this Inbox.",
+        "Writing them here in your own words, with the YES-to-approve flow, needs Hubtiger access (see Workshop).",
+      ],
+    },
+    {
+      title: "More from Shopify",
+      tag: "Not built yet",
+      tagTone: "off",
+      items: [
+        "Order ready for pickup, special order arrived, back in stock, pay link not paid after 2 days, and the after-hours reply can all run from Shopify and this app.",
+      ],
+    },
+  ];
+  return appShell({
+    ...shell,
     title: "Automatic texts",
     active: "automations",
-    heading: "Automatic texts",
-    lead: "Texts that send themselves when something happens in Hubtiger or Shopify. None are switched on yet.",
-    sections: [
-      {
-        title: "From Hubtiger",
-        tag: "Hubtiger sends these itself",
-        tagTone: "partial",
-        items: [
-          "Booking confirmed, checked in, quote ready, waiting on a part, ready for pickup: Hubtiger's own automatic texts keep working as they do now. Their replies arrive in this Inbox.",
-          "Writing them here in your own words, with the YES-to-approve flow, needs Hubtiger access (see Workshop).",
-        ],
-      },
-      {
-        title: "From Shopify",
-        tag: "Not built yet",
-        tagTone: "off",
-        items: [
-          "Order ready for pickup, special order arrived, back in stock, pay link not paid after 2 days, and the after-hours reply can all run from Shopify and this app. They are the next thing to build.",
-        ],
-      },
-    ],
+    body: `<div class="page">
+<h1>Automatic texts</h1>
+<p class="lead">Texts that send themselves when something happens in Shopify or Hubtiger.</p>
+${message ? `<p class="notice">${escapeHtml(message)}</p>` : ""}
+${feedbackCard(shell, feedback)}
+${sections
+  .map(
+    (s) => `<section class="card">
+<h2>${escapeHtml(s.title)} <span class="tag tag-${escapeHtml(s.tagTone)}">${escapeHtml(s.tag)}</span></h2>
+${s.items.map((i) => `<p>${escapeHtml(i)}</p>`).join("")}
+</section>`,
+  )
+  .join("")}
+</div>`,
   });
 }
 

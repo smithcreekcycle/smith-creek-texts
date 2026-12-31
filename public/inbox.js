@@ -190,6 +190,7 @@
     state.conversations.forEach(function (c) {
       var tags = el("div", { className: "convo-tags" });
       if (c.optedOut) tags.appendChild(el("span", { className: "tag tag-red", text: "Opted out" }));
+      else if (c.flag) tags.appendChild(el("span", { className: "tag tag-orange", text: c.flag }));
       else if (c.needsReply) tags.appendChild(el("span", { className: "tag tag-orange", text: "Needs reply" }));
       if (c.assignedTo) tags.appendChild(el("span", { className: "tag tag-off", text: c.assignedTo }));
       var row = el(
@@ -330,7 +331,7 @@
     return api("GET", "/api/inbox/thread?phone=" + encodeURIComponent(phone))
       .then(function (t) {
         if (phone !== state.phone) return;
-        var key = JSON.stringify([t.items, t.scheduled, t.optedOut, t.assignedTo, t.customer, t.consent]);
+        var key = JSON.stringify([t.items, t.scheduled, t.optedOut, t.assignedTo, t.customer, t.consent, t.followup]);
         var changed = key !== state.threadKey;
         state.thread = t;
         state.threadKey = key;
@@ -391,6 +392,12 @@
         return (item.from || "Shop") + " · pay link";
       case "consent_confirmation":
         return "Automatic · texting confirmation";
+      case "feedback_ask":
+        return "Automatic · feedback question";
+      case "feedback_review":
+        return "Automatic · Google review ask";
+      case "feedback_followup":
+        return "Automatic · feedback follow-up";
       case "other_system":
         return "Sent from another system (Hubtiger)";
       default:
@@ -440,6 +447,14 @@
         el("p", {
           className: "banner banner-red",
           text: "This customer texted STOP. Texting is blocked until they text START.",
+        }),
+      );
+    }
+    if (t.followup) {
+      refs.banners.appendChild(
+        el("p", {
+          className: "banner banner-yellow",
+          text: t.followup.label + ". Follow up with this customer, then mark done.",
         }),
       );
     }

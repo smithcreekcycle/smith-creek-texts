@@ -7,6 +7,7 @@
 //   routes/paymentWebhooks   processor webhooks (raw body, signature-verified)
 //   routes/shopifyWebhooks   Shopify order/refund webhooks (raw body, signature-verified)
 //   routes/twilioWebhooks    Twilio webhooks (signature-verified)
+//   feedback.js              the purchase feedback loop (1-10 text after orders over $300)
 //   routes/login             passwordless staff login
 //   routes/staff             staff pages (geo-restricted, logged in, CSRF)
 //   views.js                 all HTML
@@ -38,6 +39,8 @@ const { createPosRouter } = require("./routes/pos");
 const twilioMessages = require("./twilioMessages");
 const shopifyCustomers = require("./shopifyCustomers");
 const { createInbox } = require("./inbox");
+const { createFeedback } = require("./feedback");
+const shopifyFeedbackOrders = require("./shopifyFeedbackOrders");
 const path = require("path");
 const createTwilioWebhookRouter = require("./routes/twilioWebhooks");
 const createLoginRouter = require("./routes/login");
@@ -103,10 +106,19 @@ function createServices() {
     deposits,
     baseUrl: auth.getAppBaseUrl(),
   });
-  return { storeCredit, deposits, inbox, twilioClient };
+  const feedback = createFeedback({
+    db,
+    twilioMessages,
+    client: twilioClient,
+    orders: shopifyFeedbackOrders,
+    customers: shopifyCustomers,
+    inbox,
+    baseUrl: auth.getAppBaseUrl(),
+  });
+  return { storeCredit, deposits, inbox, twilioClient, feedback };
 }
 
-function buildApp({ deposits, storeCredit, inbox, twilioClient } = createServices()) {
+function buildApp({ deposits, storeCredit, inbox, twilioClient, feedback = null } = createServices()) {
   const app = express();
 
   // Render sits in front of this app as a reverse proxy. Trusting it lets
@@ -126,7 +138,7 @@ function buildApp({ deposits, storeCredit, inbox, twilioClient } = createService
   // 1. Webhooks that verify a signature over the raw body come before the
   //    parsers: the payment processor's, then Shopify's.
   app.use(createPaymentWebhookRouter({ deposits, payments: helcimPayments, stripePayments }));
-  app.use(createShopifyWebhookRouter({ db, storeCredit }));
+  app.use(createShopifyWebhookRouter({ db, storeCredit, feedback }));
 
   // 2. Body parsers. Twilio posts form-encoded; everything else is a browser
   //    form or JSON. 100kb is generous for anything this app receives.
@@ -134,7 +146,7 @@ function buildApp({ deposits, storeCredit, inbox, twilioClient } = createService
   app.use(express.json({ limit: "100kb" }));
 
   // 3. Twilio webhooks: machine-to-machine, never need a session.
-  app.use(createTwilioWebhookRouter({ db, inbox }));
+  app.use(createTwilioWebhookRouter({ db, inbox, feedback }));
 
   // 3b. The POS "Texts" extension: no cookies or session; each request
   //     carries a token Shopify POS signed with this app's client secret.
@@ -184,7 +196,7 @@ function buildApp({ deposits, storeCredit, inbox, twilioClient } = createService
     }),
   );
   app.use(createLoginRouter());
-  app.use(createInboxRouter({ db, inbox, twilioMessages, client: twilioClient }));
+  app.use(createInboxRouter({ db, inbox, twilioMessages, client: twilioClient, feedback }));
   app.use(createStaffRouter({ db, deposits, storeCredit, twilioMessages }));
 
   // 6. Catch-alls, after every real route.
@@ -219,7 +231,7 @@ function buildApp({ deposits, storeCredit, inbox, twilioClient } = createService
 // subscriptions exist, then look for recent deposit orders that haven't been
 // dealt with. Runs once at boot and then on a timer. Never throws - a
 // Shopify outage must not take the texting inbox down with it.
-function startBackgroundTasks({ storeCredit, inbox }) {
+function startBackgroundTasks({ storeCredit, inbox, feedback = null }) {
   // Texts scheduled for later. Checked every 30 seconds while the app is
   // awake (see SECURITY.md about the free plan sleeping).
   if (inbox) {
@@ -231,6 +243,18 @@ function startBackgroundTasks({ storeCredit, inbox }) {
         })
         .catch((err) => console.error("[background] scheduled texts failed", err.message));
     }, 30_000).unref();
+  }
+  // Feedback texts that have come due. Checked once a minute; the module
+  // itself decides whether it's switched on and inside sending hours.
+  if (feedback) {
+    setInterval(() => {
+      feedback
+        .runDue()
+        .then((r) => {
+          if (r.asked || r.skipped || r.failed || r.held) console.log("[background] feedback texts", r);
+        })
+        .catch((err) => console.error("[background] feedback texts failed", err.message));
+    }, 60_000).unref();
   }
   if (!shopifyConfigured()) return Promise.resolve();
   let running = false;
@@ -250,6 +274,15 @@ function startBackgroundTasks({ storeCredit, inbox }) {
       if (sweep.changed > 0 || sweep.failed > 0) console.log("[background] deposit sweep", sweep);
     } catch (err) {
       console.error("[background] deposit sweep failed", err.message);
+    }
+    try {
+      // Orders the feedback loop wasn't told about by a webhook.
+      if (feedback) {
+        const swept = await feedback.sweep();
+        if (swept.queued > 0 || swept.expired > 0) console.log("[background] feedback sweep", swept);
+      }
+    } catch (err) {
+      console.error("[background] feedback sweep failed", err.message);
     } finally {
       running = false;
     }
