@@ -29,7 +29,9 @@
         return r.ok ? r.json() : null;
       })
       .then(function (data) {
-        if (data && data.counts) badge.textContent = data.counts.needsReply ? data.counts.needsReply + " new" : "";
+        if (!data || !data.counts) return;
+        badge.textContent = data.counts.needsReply ? data.counts.needsReply + " new" : "";
+        badge.setAttribute("data-n", data.counts.needsReply || "");
       })
       .catch(function () {});
   }

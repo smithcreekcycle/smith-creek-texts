@@ -4,6 +4,8 @@
 // The one rule: anything that isn't a literal in this file goes through
 // escapeHtml() before it's interpolated.
 
+const { CAN_PUT_ON_ACCOUNT, FOUND_LATE } = require("./deposits");
+
 const ORANGE = "#FF5A1F";
 const RED = "#c0392b";
 
@@ -26,7 +28,7 @@ function formatDateTime(value) {
 }
 
 function formatMoney(cents) {
-  return `$${(Number(cents) / 100).toFixed(2)}`;
+  return `$${(Number(cents) / 100).toFixed(2).replace(/\B(?=(\d{3})+\.)/g, ",")}`;
 }
 
 function csrfField(csrfToken) {
@@ -73,6 +75,10 @@ function loginShell(inner) {
 <head>
 <title>Log in - Smith Creek Texts</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#111111">
+<link rel="icon" href="/static/icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Archivo+Black&display=swap" rel="stylesheet">
@@ -222,6 +228,13 @@ const DEPOSIT_NOTICES = {
   busy: "That order is being updated right now. Try again in a minute.",
   invalid: "That didn't look like an order number. Use the number from Shopify, like #1234.",
   error: "Something went wrong talking to Shopify. Nothing was changed; try again in a minute.",
+  card_on_account: "Done. The deposit is on the customer's account.",
+  card_waiting:
+    "Saved. Shopify isn't letting this app add store credit yet; the deposit goes on the customer's account by itself as soon as it does.",
+  card_problem: "Saved, but it needs a look - see the tables below.",
+  card_dismissed: "Marked as an ordinary sale.",
+  card_pick: "Pick the customer from the list first.",
+  card_gone: "Someone already dealt with that card payment.",
 };
 
 function depositAction({ csrfToken, orderId, action, label }) {
@@ -288,8 +301,79 @@ function orderDepositRow(d, { csrfToken, shopAdminUrl }) {
 </tr>`;
 }
 
+// Everything a deposit needs, said plainly at the top if any of it is off.
+function setupNotice(setup, shopAdminUrl) {
+  if (!setup) return "";
+  const problems = [];
+  if (setup.missing.length > 0) {
+    problems.push(
+      `<strong>Deposits can't reach customers' accounts yet.</strong> Shopify hasn't allowed this app to ${escapeHtml(setup.missing.join(", "))}. ${
+        shopAdminUrl
+          ? `<a href="${escapeHtml(`${shopAdminUrl}/settings/apps`)}" rel="noopener noreferrer" target="_blank">Open the app's page in Shopify</a> and approve the update.`
+          : "Approve the update on the app's page in Shopify."
+      } Deposits paid in the meantime go on by themselves once it's approved.`,
+    );
+  }
+  if (!setup.processorOk) {
+    problems.push("<strong>Helcim isn't answering this app.</strong> Check the API token in Render and its permissions.");
+  }
+  if (problems.length > 0) return problems.map((p) => `<p class="warn">${p}</p>`).join("");
+  if (!setup.shopifyChecked) return "";
+  return `<p class="muted"><span class="tag tag-ok">Connected</span> Helcim and Shopify are both connected. ${
+    setup.lastWebhookAt
+      ? `Last payment notice from Helcim: ${escapeHtml(formatDateTime(setup.lastWebhookAt))}.`
+      : "No instant payment notice from Helcim yet, so card payments are picked up every 5 minutes."
+  }</p>`;
+}
+
+// Card payments waiting for someone to say whose they are. The customer
+// search inside each one is run by /static/payments.js.
+function cardPaymentItem(p, { csrfToken }) {
+  const id = escapeHtml(p.transaction_id);
+  const suggested = p.suggested_customer_id && p.suggested_customer_name;
+  const about = [
+    formatDateTime(p.paid_at),
+    p.card_name ? `card name ${p.card_name}` : "no name on the card",
+    p.invoice_number ? `Helcim ${p.invoice_number}` : null,
+  ]
+    .filter(Boolean)
+    .join(" \u00b7 ");
+  let hint = "";
+  if (suggested) hint = `Looks like ${p.suggested_customer_name}: ${p.suggested_why}.`;
+  else if (p.suggested_why) hint = `${p.suggested_why.charAt(0).toUpperCase()}${p.suggested_why.slice(1)}.`;
+  return `<li class="pay-item">
+<div class="pay-head"><strong>${escapeHtml(formatMoney(p.amount_cents))}</strong> <span class="tag ${p.state === "needs_customer" ? "tag-orange" : "tag-partial"}">${p.state === "needs_customer" ? "Deposit: whose?" : "No matching sale"}</span></div>
+<div class="muted">${escapeHtml(about)}</div>
+${hint ? `<div>${escapeHtml(hint)}</div>` : ""}
+<form method="POST" action="/payments/card" class="pay-form" data-pick-customer>
+${csrfField(csrfToken)}
+<input type="hidden" name="transaction_id" value="${id}">
+<input type="hidden" name="customer_id" value="${escapeHtml(suggested ? p.suggested_customer_id : "")}">
+<label class="field">Customer
+<input type="search" name="customer_name" value="${escapeHtml(suggested ? p.suggested_customer_name : "")}" placeholder="Find by name, phone or email" autocomplete="off"></label>
+<div class="results" data-results hidden></div>
+<label class="field">What's it for?
+<input type="text" name="note" maxlength="200" value="${escapeHtml(p.note || "")}" placeholder="Orbea Wild, size L"></label>
+<div class="pay-actions">
+<button type="submit" name="action" value="account" class="btn btn-orange">Put on their account</button>
+<button type="submit" name="action" value="not_deposit" class="btn">Not a deposit</button>
+</div>
+</form>
+</li>`;
+}
+
+function cardPaymentsSection(cardPayments, { csrfToken }) {
+  if (cardPayments.length === 0) return "";
+  return `<h2 id="card-payments">Card payments to sort <span style="color:${RED};">(${cardPayments.length})</span></h2>
+<p style="color:#444;">Money that came in through Helcim with no sale for that amount in Shopify around the same time. Usually that's a deposit. Pick the customer and it goes on their account as store credit.</p>
+<ul class="pay-list">${cardPayments.map((p) => cardPaymentItem(p, { csrfToken })).join("")}</ul>`;
+}
+
 // What a payment-link row says about its store credit.
 function linkCreditLabel(d) {
+  if (d.status === "order_retry") return "goes on by itself once Shopify allows it";
+  if (d.status === "order_failed" && d.error_message === FOUND_LATE) return FOUND_LATE;
+  if (d.status === "order_failed" && CAN_PUT_ON_ACCOUNT.includes(d.error_message)) return "not on their account yet";
   if (d.status === "order_failed") return "check the table above; if it's missing, add store credit by hand";
   if (!d.shopify_order_name) return "-";
   if (d.credit_state == null) return "pending";
@@ -301,6 +385,8 @@ function linkCreditLabel(d) {
 function paymentsHistoryPage({
   deposits,
   orderDeposits = [],
+  cardPayments = [],
+  setup = null,
   csrfToken,
   notice,
   shopAdminUrl = null,
@@ -312,8 +398,13 @@ function paymentsHistoryPage({
   const accountRows = orderDeposits.map((d) => orderDepositRow(d, { csrfToken, shopAdminUrl })).join("");
   const linkRows = deposits
     .map(function (d) {
-      const statusColor = d.status === "paid" ? "#2ecc71" : d.status === "order_failed" ? "#e67e22" : "#999";
-      const statusLabel = d.status === "order_failed" ? "paid - needs manual entry" : d.status;
+      const statusColor = d.status === "paid" ? "#2ecc71" : d.status === "order_failed" || d.status === "order_retry" ? "#e67e22" : "#999";
+      const statusLabel =
+        d.status === "order_failed"
+          ? "paid - needs manual entry"
+          : d.status === "order_retry"
+            ? "paid - waiting on Shopify"
+            : d.status;
       const orderCell = d.shopify_order_name
         ? escapeHtml(d.shopify_order_name)
         : d.status === "order_failed"
@@ -321,12 +412,17 @@ function paymentsHistoryPage({
           : "-";
       return `<tr>
 <td>${escapeHtml(formatDateTime(d.created_at))}</td>
-<td>${escapeHtml(d.phone)}</td>
+<td>${escapeHtml(d.customer_name || d.phone || "")}</td>
+<td>${d.source === "card" ? "Card" : "Text link"}</td>
 <td>${escapeHtml(formatMoney(d.amount_cents))}</td>
 <td>${escapeHtml(d.note || "")}</td>
 <td style="color:${statusColor}; font-weight:bold;">${escapeHtml(statusLabel)}</td>
 <td>${orderCell}</td>
-<td>${escapeHtml(linkCreditLabel(d))}</td>
+<td>${escapeHtml(linkCreditLabel(d))}${
+        d.status === "order_failed" && CAN_PUT_ON_ACCOUNT.includes(d.error_message)
+          ? `<form method="POST" action="/payments/retry">${csrfField(csrfToken)}<input type="hidden" name="deposit_id" value="${escapeHtml(d.id)}"><button type="submit" class="btn btn-small">Put on account now</button></form>`
+          : ""
+      }</td>
 </tr>`;
     })
     .join("");
@@ -336,9 +432,11 @@ function paymentsHistoryPage({
     body: `<h1>Deposits &amp; payment links</h1>
 ${PAY_TABS}
 ${noticeText ? `<p class="notice">${escapeHtml(noticeText)}</p>` : ""}
+${setupNotice(setup, shopAdminUrl)}
+${cardPaymentsSection(cardPayments, { csrfToken })}
 
 <h2>Deposits on account${waiting ? ` <span style="color:${RED};">(${waiting} need${waiting === 1 ? "s" : ""} you)</span>` : ""}</h2>
-<p style="color:#444;">A deposit is held as <strong>store credit</strong> on the customer's Shopify profile. It gets there two ways: a paid text payment link, or ringing up the <strong>Customer Deposit</strong> item (SKU ${escapeHtml(depositSku)}) in Shopify POS with the customer attached. At pickup, choose <strong>Store credit</strong> as the payment method. To cancel a deposit, refund the deposit order in Shopify and the credit comes back off by itself.</p>
+<p style="color:#444;">A deposit is held as <strong>store credit</strong> on the customer's Shopify profile. It gets there by itself when a text payment link is paid, when the <strong>Customer Deposit</strong> item (SKU ${escapeHtml(depositSku)}) is rung up in Shopify POS with the customer attached, or when a Helcim invoice says it's a deposit and has the customer's phone or email. A card payment taken any other way shows up above to be sorted. At pickup, choose <strong>Store credit</strong> as the payment method. To cancel a deposit, refund the deposit order in Shopify and the credit comes back off by itself.</p>
 <div class="table-wrap"><table class="table">
 <tr><th>Order</th><th>Note</th><th>Store credit issued</th><th>Status</th><th></th></tr>
 ${accountRows || `<tr><td colspan="5" style="color:#666;">No deposits yet.</td></tr>`}
@@ -351,11 +449,12 @@ ${csrfField(csrfToken)}
 <button type="submit" class="btn btn-small">Check</button>
 </form>
 
-<h2>Payment links</h2>
+<h2>Payment links and card deposits</h2>
 <div class="table-wrap"><table class="table">
-<tr><th>Sent</th><th>Phone</th><th>Amount</th><th>Note</th><th>Status</th><th>Shopify order</th><th>Store credit</th></tr>
-${linkRows || `<tr><td colspan="7" style="color:#666;">No payment links yet.</td></tr>`}
-</table></div>`,
+<tr><th>When</th><th>Customer</th><th>How</th><th>Amount</th><th>Note</th><th>Status</th><th>Shopify order</th><th>Store credit</th></tr>
+${linkRows || `<tr><td colspan="8" style="color:#666;">None yet.</td></tr>`}
+</table></div>
+<script src="/static/payments.js"></script>`,
   });
 }
 

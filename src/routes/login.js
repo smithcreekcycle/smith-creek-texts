@@ -10,7 +10,7 @@ const views = require("../views");
 // Login tokens are 32 random bytes, hex-encoded (auth.js).
 const TOKEN_PATTERN = /^[a-f0-9]{64}$/;
 
-function createLoginRouter() {
+function createLoginRouter({ db = null } = {}) {
   const router = express.Router();
 
   function loginPage(options) {
@@ -87,6 +87,8 @@ function createLoginRouter() {
             .send(loginPage({ error: "send_failed" }));
         }
         req.session.authedEmail = email;
+        // When this login started; a phone's alerts follow it (routes/phoneApp.js).
+        req.session.authedAt = Date.now();
         req.session.save((saveErr) => {
           if (saveErr) {
             console.error("Failed to save session on login", saveErr.message);
@@ -101,9 +103,19 @@ function createLoginRouter() {
     }),
   );
 
-  router.post("/logout", security.verifyCsrf, (req, res) => {
-    req.session.destroy(() => res.redirect("/login"));
-  });
+  router.post(
+    "/logout",
+    security.verifyCsrf,
+    asyncHandler(async (req, res) => {
+      // A logged-out phone stops getting alerts.
+      if (db && req.session.pushEndpoint) {
+        await db
+          .deletePushSubscription(req.session.pushEndpoint)
+          .catch((err) => console.error("Couldn't turn off alerts on logout", err.message));
+      }
+      req.session.destroy(() => res.redirect("/login"));
+    }),
+  );
 
   return router;
 }

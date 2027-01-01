@@ -13,7 +13,13 @@ const views = require("../views");
 const appViews = require("../appViews");
 const { createFrame } = require("../appFrame");
 const { getAccessToken } = require("../shopify");
-const { sendPaymentLinkSchema, depositActionSchema, validate } = require("../validation");
+const {
+  sendPaymentLinkSchema,
+  depositActionSchema,
+  cardPaymentActionSchema,
+  depositRetrySchema,
+  validate,
+} = require("../validation");
 
 const staffOnly = [auth.requireCanada, auth.requireAuth];
 
@@ -46,9 +52,17 @@ function noticeFor(result) {
   }
 }
 
-function createStaffRouter({ db, deposits, storeCredit, twilioMessages }) {
+// What to say after a deposit was put on an account (deposits.js outcomes).
+function accountNotice(result) {
+  const outcome = result.deposit || result.outcome;
+  if (outcome === "will_retry") return "card_waiting";
+  if (outcome === "already_on_account" || outcome === "not_waiting") return "card_gone";
+  return outcome === "on_account" && result.storeCredit === "credited" ? "card_on_account" : "card_problem";
+}
+
+function createStaffRouter({ db, deposits, storeCredit, twilioMessages, cardPayments = null, depositSetup = null }) {
   const router = express.Router();
-  const { shell } = createFrame({ db, twilioMessages });
+  const { shell, currentStaff } = createFrame({ db, twilioMessages });
 
   // Payment pages sit inside the app frame, with the left-hand menu.
   async function render(req, res, view, status = 200) {
@@ -149,13 +163,20 @@ function createStaffRouter({ db, deposits, storeCredit, twilioMessages }) {
     "/payments",
     staffOnly,
     asyncHandler(async (req, res) => {
-      const [recent, orderDeposits] = await Promise.all([db.getRecentDeposits(), db.getRecentOrderDeposits()]);
+      const [recent, orderDeposits, toSort, setup] = await Promise.all([
+        db.getRecentDeposits(),
+        db.getRecentOrderDeposits(),
+        cardPayments ? db.getCardPaymentsForStaff() : [],
+        depositSetup ? depositSetup.status().catch(() => null) : null,
+      ]);
       await render(
         req,
         res,
         views.paymentsHistoryPage({
           deposits: recent,
           orderDeposits,
+          cardPayments: toSort,
+          setup,
           csrfToken: security.csrfToken(req),
           notice: typeof req.query.notice === "string" ? req.query.notice : null,
           shopAdminUrl: shopAdminUrl(),
@@ -196,6 +217,59 @@ function createStaffRouter({ db, deposits, storeCredit, twilioMessages }) {
         notice = err && err.name === "RetryLater" ? "busy" : "error";
       }
       res.redirect(`/payments?notice=${notice}`);
+    }),
+  );
+
+  // A card payment that had no sale behind it: put it on a customer's account
+  // as a deposit, or say it wasn't one.
+  router.post(
+    "/payments/card",
+    staffOnly,
+    security.staffActionLimiter,
+    security.verifyCsrf,
+    asyncHandler(async (req, res) => {
+      const { data, error: validationError } = validate(cardPaymentActionSchema, req.body || {});
+      if (!cardPayments || validationError) return res.redirect("/payments?notice=error");
+      if (data.action === "account" && !data.customer_id) return res.redirect("/payments?notice=card_pick");
+
+      const { staffName } = await currentStaff(req);
+      let notice;
+      try {
+        const result =
+          data.action === "account"
+            ? await cardPayments.putOnAccount({
+                transactionId: data.transaction_id,
+                customerId: data.customer_id,
+                note: data.note,
+                by: staffName,
+              })
+            : await cardPayments.notADeposit({ transactionId: data.transaction_id, by: staffName });
+        notice = data.action === "account" ? accountNotice(result) : "card_dismissed";
+        console.log("[staff] card payment sorted", { transactionId: data.transaction_id, by: staffName, ...result });
+      } catch (err) {
+        if (err && err.expose) notice = /Pick the customer/.test(err.message) ? "card_pick" : "card_gone";
+        else {
+          console.error("Unexpected error sorting a card payment", err);
+          notice = "error";
+        }
+      }
+      res.redirect(`/payments?notice=${notice}`);
+    }),
+  );
+
+  // A text-link deposit that was paid while the app had no permission to
+  // record it. deposits.js only accepts ones Shopify definitely refused.
+  router.post(
+    "/payments/retry",
+    staffOnly,
+    security.staffActionLimiter,
+    security.verifyCsrf,
+    asyncHandler(async (req, res) => {
+      const { data, error: validationError } = validate(depositRetrySchema, req.body || {});
+      if (validationError) return res.redirect("/payments?notice=error");
+      const result = await deposits.retryRefused(data.deposit_id);
+      console.log("[staff] deposit retried", { depositId: data.deposit_id, ...result });
+      res.redirect(`/payments?notice=${accountNotice(result)}`);
     }),
   );
 

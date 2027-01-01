@@ -167,7 +167,15 @@ function createInboxRouter({ db, inbox, twilioMessages, client, feedback = null 
     asyncHandler(async (req, res) => {
       const [base, savedReplies, routing] = await Promise.all([shell(req), db.getSavedReplies(), routingStatus()]);
       const notice = typeof req.query.notice === "string" ? req.query.notice : null;
-      res.type("html").send(appViews.settingsPage(base, { savedReplies, staff: base.staff, routing, notice }));
+      res.type("html").send(
+        appViews.settingsPage(base, {
+          savedReplies,
+          staff: base.staff,
+          routing,
+          notice,
+          appOrigin: auth.getAppBaseUrl(),
+        }),
+      );
     }),
   );
 

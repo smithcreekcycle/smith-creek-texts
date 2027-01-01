@@ -11,9 +11,26 @@ const { escapeHtml } = require("./views");
 const FONTS =
   "https://fonts.googleapis.com/css2?family=Archivo:wght@600;800&family=Inter:wght@400;500;600;700&family=Permanent+Marker&display=swap";
 
-function navLink({ href, label, active, badge }) {
+// Everything a browser needs to offer this as an app. Shared with the login
+// page, which is where a new phone starts.
+const APP_HEAD = `<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#111111">
+<link rel="icon" href="/static/icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">`;
+
+// Menu icons, shown only on phones where the menu is a bar of tabs.
+const NAV_ICONS = {
+  inbox: "M4 5h16v11H9l-5 4z",
+  workshop: "M14.5 6.5a4 4 0 0 0 5 5L10 21l-4-4 9.5-9.5M14.5 6.5l3-3a5 5 0 0 1 3 3l-3 3",
+  automations: "M12 7v5l3 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18",
+  payments: "M3 6h18v12H3zM3 10h18M7 15h4",
+  settings: "M4 7h10M18 7h2M4 17h2M10 17h10M16 5v4M8 15v4",
+};
+
+function navLink({ href, label, short, name, active, badge }) {
   return `<a href="${escapeHtml(href)}" class="nav-link${active ? " active" : ""}"${active ? ' aria-current="page"' : ""}>
-<span>${escapeHtml(label)}</span>${badge ? `<span class="nav-badge" data-badge="${escapeHtml(badge)}"></span>` : ""}</a>`;
+<svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${NAV_ICONS[name]}"/></svg>
+<span class="nav-long">${escapeHtml(label)}</span><span class="nav-short" aria-hidden="true">${escapeHtml(short || label)}</span>${badge ? `<span class="nav-badge" data-badge="${escapeHtml(badge)}"></span>` : ""}</a>`;
 }
 
 function statusRow(label, value, tone) {
@@ -35,6 +52,7 @@ function appShell({ title, active, csrfToken, staffName, staff, connections, bod
 <title>${escapeHtml(title)} - Smith Creek Texts</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="csrf-token" content="${escapeHtml(csrfToken)}">
+${APP_HEAD}
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="${FONTS}" rel="stylesheet">
@@ -48,11 +66,11 @@ function appShell({ title, active, csrfToken, staffName, staff, connections, bod
     <div class="brand-texts">Texts</div>
   </div>
   <div class="nav">
-    ${navLink({ href: "/inbox", label: "Inbox", active: active === "inbox", badge: "inbox" })}
-    ${navLink({ href: "/workshop", label: "Workshop", active: active === "workshop" })}
-    ${navLink({ href: "/automations", label: "Automatic texts", active: active === "automations" })}
-    ${navLink({ href: "/payments", label: "Deposits & payments", active: active === "payments" })}
-    ${navLink({ href: "/settings", label: "Settings", active: active === "settings" })}
+    ${navLink({ href: "/inbox", name: "inbox", label: "Inbox", active: active === "inbox", badge: "inbox" })}
+    ${navLink({ href: "/workshop", name: "workshop", label: "Workshop", active: active === "workshop" })}
+    ${navLink({ href: "/automations", name: "automations", label: "Automatic texts", short: "Automatic", active: active === "automations" })}
+    ${navLink({ href: "/payments", name: "payments", label: "Deposits & payments", short: "Deposits", active: active === "payments" })}
+    ${navLink({ href: "/settings", name: "settings", label: "Settings", active: active === "settings" })}
   </div>
   <div class="connected">
     <div class="connected-title">Connected</div>
@@ -68,10 +86,12 @@ function appShell({ title, active, csrfToken, staffName, staff, connections, bod
   </div>
 </nav>
 <main class="main">
+<div id="phone-bar" class="phone-bar" role="status" hidden></div>
 ${body}
 </main>
 </div>
 <script src="/static/app.js"></script>
+<script src="/static/phone.js"></script>
 </body>
 </html>`;
 }
@@ -331,7 +351,27 @@ ${s.items.map((i) => `<p>${escapeHtml(i)}</p>`).join("")}
   });
 }
 
-function settingsPage(shell, { savedReplies, staff, routing, notice }) {
+// Installing on a phone and turning alerts on. /static/phone.js shows the
+// parts that apply to whatever this page is open on.
+function phoneAppCard(appOrigin) {
+  const host = String(appOrigin || "").replace(/^https?:\/\//, "");
+  return `<section class="card" id="phone-app" data-origin="${escapeHtml(appOrigin || "")}">
+<h2>Phone app</h2>
+<p data-phone="away" hidden>To install the app, open <a href="${escapeHtml(appOrigin || "")}/settings">${escapeHtml(host)}</a>. Login links only open the app from that address.</p>
+<p data-phone="installed" hidden><span class="tag tag-ok">Installed</span> You're using the app.</p>
+<div data-phone="install" hidden><p>Put Texts on this device with its own icon and window.</p>
+<p class="card-actions"><button type="button" class="btn btn-orange" data-action="install">Install the app</button></p></div>
+<p data-phone="how"><strong>On an Android phone:</strong> open <strong>${escapeHtml(host)}</strong> in Chrome, log in, then tap the three dots, <strong>Add to Home screen</strong>, <strong>Install</strong>.</p>
+<div data-phone="alerts-off" hidden><p>Get an alert when a customer texts, leaves a voicemail or pays a deposit.</p>
+<p class="card-actions"><button type="button" class="btn btn-orange" data-action="on">Turn on alerts</button></p></div>
+<div data-phone="alerts-on" hidden><p><span class="tag tag-ok">On</span> This device gets an alert when a customer texts, leaves a voicemail or pays a deposit. When the login runs out after 5 days it still gets them, without names or messages, until you log in again.</p>
+<p class="card-actions"><button type="button" class="btn" data-action="test">Send a test alert</button> <button type="button" class="btn" data-action="off">Turn off</button></p></div>
+<p class="warn" data-phone="blocked" hidden>Alerts are blocked on this device. On Android, hold the Texts icon, then App info, Notifications, and turn them on.</p>
+<p class="muted" data-phone="status" role="status"></p>
+</section>`;
+}
+
+function settingsPage(shell, { savedReplies, staff, routing, notice, appOrigin = "" }) {
   const NOTICES = {
     reply_added: "Saved reply added.",
     reply_deleted: "Saved reply removed.",
@@ -363,9 +403,11 @@ function settingsPage(shell, { savedReplies, staff, routing, notice }) {
     ...shell,
     title: "Settings",
     active: "settings",
+    bodyClass: "page-settings",
     body: `<div class="page">
 <h1>Settings</h1>
 ${message ? `<p class="notice">${escapeHtml(message)}</p>` : ""}
+${phoneAppCard(appOrigin)}
 <section class="card">
 <h2>Incoming texts</h2>
 ${routingHtml}
@@ -415,4 +457,4 @@ ${csrf}
   });
 }
 
-module.exports = { appShell, inboxPage, workshopPage, automationsPage, settingsPage };
+module.exports = { APP_HEAD, appShell, inboxPage, workshopPage, automationsPage, settingsPage };

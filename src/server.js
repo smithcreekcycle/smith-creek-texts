@@ -3,6 +3,9 @@
 //
 //   deposits.js              the payment-link / paid-deposit workflow
 //   storeCredit.js           deposits held as Shopify store credit (text + POS)
+//   cardPayments.js          terminal and other card payments: sale or deposit, and whose
+//   push.js                  alerts on the shop's phones
+//   routes/phoneApp          what makes this installable as a phone app
 //   helcimPayments.js        payment processor API client + webhook verification
 //   routes/paymentWebhooks   processor webhooks (raw body, signature-verified)
 //   routes/shopifyWebhooks   Shopify order/refund webhooks (raw body, signature-verified)
@@ -41,6 +44,12 @@ const shopifyCustomers = require("./shopifyCustomers");
 const { createInbox } = require("./inbox");
 const { createFeedback } = require("./feedback");
 const shopifyFeedbackOrders = require("./shopifyFeedbackOrders");
+const shopify = require("./shopify");
+const webpush = require("web-push");
+const { createPush } = require("./push");
+const { createCardPayments } = require("./cardPayments");
+const { createDepositSetup } = require("./depositSetup");
+const { createPhoneAppRouter, createPushApiRouter } = require("./routes/phoneApp");
 const path = require("path");
 const createTwilioWebhookRouter = require("./routes/twilioWebhooks");
 const createLoginRouter = require("./routes/login");
@@ -51,6 +60,10 @@ const PORT = process.env.PORT || 3000;
 // How often the app re-checks its Shopify webhook subscriptions and sweeps
 // for deposit orders a webhook didn't tell it about.
 const BACKGROUND_INTERVAL_MS = 30 * 60 * 1000;
+// How often it asks the card processor what came in. Its notifications
+// usually get here first; this is what catches the ones that don't, and what
+// decides on payments still waiting for their sale to be rung in.
+const CARD_PAYMENTS_INTERVAL_MS = 5 * 60 * 1000;
 
 // A missing DATABASE_URL doesn't fail loudly on its own - db.js quietly
 // no-ops every query and the session store throws something confusing on the
@@ -95,8 +108,28 @@ function shopifyConfigured() {
 // The two services that hold the business rules. Built once and shared by
 // the routes and the background tasks.
 function createServices() {
+  const push = createPush({ db, webpush, customers: shopifyCustomers });
   const storeCredit = createStoreCreditService({ db, shopifyOrders, shopifyStoreCredit });
-  const deposits = createDepositService({ db, payments: helcimPayments, shopifyOrders, storeCredit, sms });
+  const deposits = createDepositService({
+    db,
+    payments: helcimPayments,
+    shopifyOrders,
+    storeCredit,
+    sms,
+    alert: push.notify,
+    nameFor: push.nameFor,
+  });
+  const cardPayments = createCardPayments({
+    db,
+    payments: helcimPayments,
+    shopifyOrders,
+    customers: shopifyCustomers,
+    deposits,
+    depositSku: storeCredit.sku,
+    liveFrom: storeCredit.liveFrom,
+    alert: push.notify,
+  });
+  const depositSetup = createDepositSetup({ db, shopify, payments: helcimPayments });
   const twilioClient = twilioMessages.getClient();
   const inbox = createInbox({
     db,
@@ -115,10 +148,19 @@ function createServices() {
     inbox,
     baseUrl: auth.getAppBaseUrl(),
   });
-  return { storeCredit, deposits, inbox, twilioClient, feedback };
+  return { storeCredit, deposits, inbox, twilioClient, feedback, push, cardPayments, depositSetup };
 }
 
-function buildApp({ deposits, storeCredit, inbox, twilioClient, feedback = null } = createServices()) {
+function buildApp({
+  deposits,
+  storeCredit,
+  inbox,
+  twilioClient,
+  feedback = null,
+  push = null,
+  cardPayments = null,
+  depositSetup = null,
+} = createServices()) {
   const app = express();
 
   // Render sits in front of this app as a reverse proxy. Trusting it lets
@@ -137,7 +179,15 @@ function buildApp({ deposits, storeCredit, inbox, twilioClient, feedback = null 
   // Order matters from here down.
   // 1. Webhooks that verify a signature over the raw body come before the
   //    parsers: the payment processor's, then Shopify's.
-  app.use(createPaymentWebhookRouter({ deposits, payments: helcimPayments, stripePayments }));
+  app.use(
+    createPaymentWebhookRouter({
+      deposits,
+      payments: helcimPayments,
+      stripePayments,
+      cardPayments,
+      onDelivery: depositSetup ? depositSetup.noteWebhook : undefined,
+    }),
+  );
   app.use(createShopifyWebhookRouter({ db, storeCredit, feedback }));
 
   // 2. Body parsers. Twilio posts form-encoded; everything else is a browser
@@ -146,7 +196,7 @@ function buildApp({ deposits, storeCredit, inbox, twilioClient, feedback = null 
   app.use(express.json({ limit: "100kb" }));
 
   // 3. Twilio webhooks: machine-to-machine, never need a session.
-  app.use(createTwilioWebhookRouter({ db, inbox, feedback }));
+  app.use(createTwilioWebhookRouter({ db, inbox, feedback, push }));
 
   // 3b. The POS "Texts" extension: no cookies or session; each request
   //     carries a token Shopify POS signed with this app's client secret.
@@ -154,6 +204,10 @@ function buildApp({ deposits, storeCredit, inbox, twilioClient, feedback = null 
 
   // The inbox's script and styles. Static, public, no secrets.
   app.use("/static", express.static(path.join(__dirname, "..", "public"), { maxAge: "1h", index: false }));
+
+  // What makes this installable as an app on a phone. Public for the same
+  // reason.
+  app.use(createPhoneAppRouter());
 
   // 4. Customer-facing pages: no login, no geo-restriction. These were the
   //    redirect targets for Stripe Checkout and are unused while Stripe is
@@ -195,9 +249,10 @@ function buildApp({ deposits, storeCredit, inbox, twilioClient, feedback = null 
       },
     }),
   );
-  app.use(createLoginRouter());
+  app.use(createLoginRouter({ db }));
+  if (push) app.use(createPushApiRouter({ db, push }));
   app.use(createInboxRouter({ db, inbox, twilioMessages, client: twilioClient, feedback }));
-  app.use(createStaffRouter({ db, deposits, storeCredit, twilioMessages }));
+  app.use(createStaffRouter({ db, deposits, storeCredit, twilioMessages, cardPayments, depositSetup }));
 
   // 6. Catch-alls, after every real route.
   app.use((_req, res) => {
@@ -231,7 +286,7 @@ function buildApp({ deposits, storeCredit, inbox, twilioClient, feedback = null 
 // subscriptions exist, then look for recent deposit orders that haven't been
 // dealt with. Runs once at boot and then on a timer. Never throws - a
 // Shopify outage must not take the texting inbox down with it.
-function startBackgroundTasks({ storeCredit, inbox, feedback = null }) {
+function startBackgroundTasks({ storeCredit, inbox, feedback = null, deposits = null, cardPayments = null }) {
   // Texts scheduled for later. Checked every 30 seconds while the app is
   // awake (see SECURITY.md about the free plan sleeping).
   if (inbox) {
@@ -289,6 +344,24 @@ function startBackgroundTasks({ storeCredit, inbox, feedback = null }) {
   }
   // unref: this timer alone should never keep the process alive.
   setInterval(run, BACKGROUND_INTERVAL_MS).unref();
+
+  async function runCardPayments() {
+    try {
+      const held = await deposits.retryHeldDeposits();
+      if (held.finished > 0) console.log("[background] held deposits finished", held);
+    } catch (err) {
+      console.error("[background] couldn't retry held deposits", err.message);
+    }
+    const r = await cardPayments.sweep();
+    if (r.added || r.settled || r.flagged || r.failed) console.log("[background] card payments", r);
+  }
+  if (deposits && cardPayments && helcimPayments.getConfig()) {
+    setInterval(
+      () => runCardPayments().catch((err) => console.error("[background] card payments failed", err.message)),
+      CARD_PAYMENTS_INTERVAL_MS,
+    ).unref();
+    return run().then(runCardPayments);
+  }
   return run();
 }
 

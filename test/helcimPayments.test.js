@@ -282,6 +282,10 @@ test("getCardTransaction normalizes the transaction and only accepts numeric ids
         amount: 50,
         currency: "CAD",
         invoiceNumber: "INV1791",
+        customerCode: "CST1131",
+        cardHolderName: " VAUGHAN   TESSA ",
+        cardNumber: "4111111111",
+        dateCreated: "2026-07-23 12:20:19",
       },
     }),
     async ({ calls }) => {
@@ -292,6 +296,9 @@ test("getCardTransaction normalizes the transaction and only accepts numeric ids
         amountCents: 5000,
         currency: "CAD",
         invoiceNumber: "INV1791",
+        customerCode: "CST1131",
+        cardName: "VAUGHAN TESSA",
+        paidAt: new Date("2026-07-23T18:20:19Z"),
       });
       assert.equal(calls[0].url, "https://api.helcim.com/v2/card-transactions/25764674");
 
@@ -325,6 +332,8 @@ test("getInvoiceByNumber returns only the invoice that was asked for", async () 
         status: "DUE",
         amountCents: 5000,
         currency: "CAD",
+        lines: [],
+        notes: "",
       });
       assert.equal(calls[0].url, "https://api.helcim.com/v2/invoices?invoiceNumber=inv1791");
     },
@@ -362,6 +371,40 @@ test("without credentials the client refuses to run rather than calling the API"
         payments.PaymentProviderError,
       );
       assert.equal(calls.length, 0);
+    },
+  );
+});
+
+test("the processor's local timestamps are read in its own time zone", () => {
+  // Alberta stopped changing its clocks in 2026, so this is UTC-6. A Node
+  // build with older time zone data says UTC-7; cardPayments.js allows for
+  // being an hour out.
+  assert.ok(
+    ["2026-12-23T18:20:19.000Z", "2026-12-23T19:20:19.000Z"].includes(
+      payments.parseProcessorTime("2026-12-23 12:20:19").toISOString(),
+    ),
+  );
+  assert.equal(payments.parseProcessorTime("2026-07-01 12:00:00").toISOString(), "2026-07-01T18:00:00.000Z");
+  assert.equal(payments.parseProcessorTime("0000-00-00 00:00:00"), null);
+  assert.equal(payments.parseProcessorTime(undefined), null);
+});
+
+test("customer contact details come only from the code that was asked for", async () => {
+  await withFakeApi(
+    () => ({
+      body: [
+        { customerCode: "CST9", contactName: "Someone Else", cellPhone: "250-555-0000" },
+        { customerCode: "CST4", contactName: "Priya Nair", cellPhone: "250-555-0133", billingAddress: { email: "p@x.ca" } },
+      ],
+    }),
+    async ({ calls }) => {
+      assert.deepEqual(await payments.getCustomerByCode("cst4"), {
+        name: "Priya Nair",
+        phones: ["250-555-0133"],
+        email: "p@x.ca",
+      });
+      assert.equal(await payments.getCustomerByCode("../invoices"), null);
+      assert.equal(calls.length, 1);
     },
   );
 });

@@ -1,15 +1,24 @@
-# The "Smith Creek Texts" app in the Dev Dashboard. Everything below mirrors
-# the app's live settings as of version smith-creek-texts-1 (Nov 18, 2026),
-# so a deploy only adds the POS extension. Changing a value here changes the
-# live app on the next deploy - in particular the scopes.
+# The "Smith Creek Texts" app in the Dev Dashboard. Changing a value here
+# changes the live app on the next deploy - in particular the scopes.
+#
+# Adding a scope releases a version that ASKS for it. Nothing is granted until
+# someone approves it on the store: Shopify admin > Settings > Apps > Smith
+# Creek Texts. Until then the app keeps the access it had.
+#
+# What the writing scopes are for (src/depositSetup.js checks the first three):
+#   write_orders                              the order that records a deposit
+#   write_customers                           a customer for a number Shopify doesn't know
+#   write_store_credit_account_transactions   the store credit itself
+#   read_store_credit_accounts                the balance shown beside a conversation
+#   read_all_orders                           taking credit back when a deposit over 60 days old is refunded
 
 client_id = "c5d63d4c655122892917ae9ecc2b75ee"
 name = "Smith Creek Texts"
-application_url = "https://texts.smithcreekcycle.ca"
+application_url = "https://text.smithcreekcycle.ca"
 embedded = false
 
 [access_scopes]
-scopes = "read_customers,read_orders,write_draft_orders,read_draft_orders,read_products,read_inventory"
+scopes = "read_customers,write_customers,read_orders,write_orders,read_all_orders,write_draft_orders,read_draft_orders,read_products,read_inventory,write_store_credit_account_transactions,read_store_credit_accounts"
 use_legacy_install_flow = false
 
 [webhooks]

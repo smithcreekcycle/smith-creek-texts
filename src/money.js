@@ -28,7 +28,8 @@ function centsToAmount(cents) {
 }
 
 function formatDollars(cents) {
-  return `$${centsToAmount(Math.abs(cents))}`;
+  const [dollars, rest] = centsToAmount(Math.abs(cents)).split(".");
+  return `$${dollars.replace(/\B(?=(\d{3})+$)/g, ",")}.${rest}`;
 }
 
 module.exports = { parseMoneyToCents, centsToAmount, formatDollars };

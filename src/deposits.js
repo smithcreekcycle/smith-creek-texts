@@ -19,6 +19,19 @@ const DUPLICATE_WINDOW_SECONDS = 120;
 
 const { formatDollars } = require("./money");
 
+// What shopify.js says when Shopify refuses for a missing permission - and
+// so definitely did nothing.
+const REFUSED_FOR_PERMISSION = "Shopify rejected the request (ACCESS_DENIED)";
+
+// A text link that turns out to have been paid days ago, without this app
+// being told. Someone may have sorted it out by hand since.
+const FOUND_LATE =
+  "This link was paid days before the app found out. Check the customer wasn't already given the deposit, then put it on their account.";
+
+// The reasons a person may press "Put on account now" on a failed deposit:
+// in each, no Shopify order was ever created.
+const CAN_PUT_ON_ACCOUNT = [REFUSED_FOR_PERMISSION, FOUND_LATE];
+
 // An error whose message was written for staff and is safe to show them.
 class DepositError extends Error {
   constructor(message) {
@@ -28,7 +41,24 @@ class DepositError extends Error {
   }
 }
 
-function createDepositService({ db, payments, shopifyOrders, storeCredit, sms, logger = console }) {
+// Shopify refused before doing anything, for a reason that isn't about this
+// deposit (a permission not approved yet, a busy moment). Trying again later
+// can't create a second order.
+function safeToRetry(err) {
+  return Boolean(err && err.applied === "no" && err.code !== "ORDER_CREATE_REFUSED");
+}
+
+function createDepositService({
+  db,
+  payments,
+  shopifyOrders,
+  storeCredit,
+  sms,
+  alert = async () => {},
+  // Turns a phone number into the customer's name, for alerts.
+  nameFor = async (phone) => phone,
+  logger = console,
+}) {
   // A lookup that only reads (or harmlessly creates) on the Shopify side.
   // If Shopify is briefly unreachable, let the error out so the processor
   // redelivers the webhook; if Shopify flatly refuses (a permission this
@@ -46,7 +76,7 @@ function createDepositService({ db, payments, shopifyOrders, storeCredit, sms, l
 
   // Records the paid deposit in Shopify as an order for the deposit item.
   // Returns the Shopify order.
-  function createShopifyDepositOrder({ customerId, amountCents, note, provider, providerReference }) {
+  function createShopifyDepositOrder({ customerId, amountCents, note, provider, providerReference, method }) {
     return shopifyOrders.createDepositOrder({
       customerId,
       amountCents,
@@ -54,7 +84,27 @@ function createDepositService({ db, payments, shopifyOrders, storeCredit, sms, l
       depositSku: storeCredit.sku,
       provider,
       providerReference,
+      ...(method ? { method } : {}),
     });
+  }
+
+  // Tells the shop's phones about a deposit. Never lets a failed alert
+  // disturb the money.
+  async function announce({ amountCents, name, phone, note, onAccount, tag }) {
+    try {
+      const who = name || (phone ? await nameFor(phone) : null);
+      await alert({
+        title: `${formatDollars(amountCents)} deposit paid`,
+        body: [who, note, onAccount ? "It's on their account." : "It still needs you: open Deposits & payments."]
+          .filter(Boolean)
+          .join(". ")
+          .replace(/\.\. /g, ". "),
+        url: "/payments",
+        tag,
+      });
+    } catch (err) {
+      logger.warn("[deposits] couldn't send the phone alert", { error: err.message });
+    }
   }
 
   // The order exists; now the credit. Whatever happens here, the Shopify
@@ -251,6 +301,13 @@ function createDepositService({ db, payments, shopifyOrders, storeCredit, sms, l
         shopifyOrderName: order.name,
       });
     } catch (err) {
+      if (safeToRetry(err) && deposit.id != null) {
+        // Shopify turned it away at the door; retryHeldDeposits() finishes it.
+        logger.warn("[deposits] paid; Shopify isn't taking the order yet", { invoiceNumber, error: err.message });
+        await db.holdDepositForRetry(deposit.id, err.message);
+        await announce({ amountCents, phone: deposit.phone, note: deposit.note, onAccount: false, tag: invoiceNumber });
+        return { outcome: "paid_will_retry", invoiceNumber };
+      }
       // Not retried automatically: the order may have been created before
       // the failure, and a blind retry could create a second one. The
       // payments page shows it as needing manual entry.
@@ -260,7 +317,122 @@ function createDepositService({ db, payments, shopifyOrders, storeCredit, sms, l
     }
 
     const storeCreditOutcome = await issueStoreCredit(order.id);
+    await announce({
+      amountCents,
+      phone: deposit.phone,
+      note: deposit.note,
+      onAccount: storeCreditOutcome === "credited",
+      tag: invoiceNumber,
+    });
     return { outcome: "paid", invoiceNumber, shopifyOrderName: order.name, storeCredit: storeCreditOutcome };
+  }
+
+  // ---- Deposits that didn't start as a text link ----
+
+  // Turns one claimed deposit row (status 'paid', no Shopify order yet) into
+  // the order and the store credit. The caller must have won the claim.
+  async function finishDeposit(row) {
+    let customerId = row.customer_id;
+    if (!customerId && row.phone) {
+      const customer = await optionalLookup("customer", () => shopifyOrders.findOrCreateCustomerByPhone(row.phone)).catch(
+        () => null,
+      );
+      customerId = customer ? customer.id : null;
+    }
+    let order;
+    try {
+      order = await createShopifyDepositOrder({
+        customerId,
+        amountCents: row.amount_cents,
+        note: row.note || "",
+        provider: "Helcim",
+        providerReference: row.helcim_invoice_number || row.card_transaction_id,
+        method: row.source === "card" ? "card" : "text_link",
+      });
+      await db.recordDepositOrderById(row.id, { shopifyOrderId: order.id, shopifyOrderName: order.name });
+    } catch (err) {
+      if (safeToRetry(err)) {
+        logger.warn("[deposits] Shopify isn't taking the deposit order yet", { id: row.id, error: err.message });
+        await db.holdDepositForRetry(row.id, err.message);
+        return { outcome: "will_retry" };
+      }
+      logger.error("[deposits] Shopify order creation failed", { id: row.id, error: err.message });
+      await db.recordDepositOrderErrorById(row.id, err.message);
+      return { outcome: "order_failed" };
+    }
+    const storeCreditOutcome = await issueStoreCredit(order.id);
+    return { outcome: "on_account", shopifyOrderName: order.name, storeCredit: storeCreditOutcome };
+  }
+
+  // Puts a card payment on a customer's account. Exactly once per card
+  // transaction: the database refuses a second claim on the same one.
+  async function putOnAccount({ transactionId, invoiceNumber, amountCents, customerId, customerName, phone, note }) {
+    const row = await db.claimCardDeposit({
+      transactionId,
+      invoiceNumber,
+      customerId,
+      customerName,
+      phone,
+      amountCents,
+      note,
+    });
+    if (!row) return { outcome: "already_on_account" };
+    const result = await finishDeposit(row);
+    if (result.outcome === "on_account") {
+      await announce({
+        amountCents,
+        name: customerName,
+        note,
+        onAccount: result.storeCredit === "credited",
+        tag: `card:${transactionId}`,
+      });
+    }
+    return result;
+  }
+
+  // Finishes deposits Shopify turned away earlier. Runs on a timer, so the
+  // moment a missing permission is approved, everything waiting on it goes
+  // through by itself. Stops at the first refusal: the rest would get the
+  // same answer.
+  async function retryHeldDeposits() {
+    const summary = { finished: 0, waiting: 0 };
+    const held = await db.getDepositsToRetry();
+    for (const candidate of held) {
+      const row = await db.claimDepositRetry(candidate.id, "order_retry");
+      if (!row) continue;
+      const result = await finishDeposit(row);
+      if (result.outcome === "on_account") summary.finished += 1;
+      if (result.outcome === "will_retry") {
+        summary.waiting = held.length - summary.finished;
+        break;
+      }
+    }
+    return summary;
+  }
+
+  // Marks a link paid without moving any money, for a person to finish.
+  async function flagLateLink(deposit) {
+    const invoiceNumber = deposit.helcim_invoice_number;
+    const invoice = await payments.getInvoiceByNumber(invoiceNumber);
+    if (!invoice || invoice.status !== "PAID" || invoice.amountCents !== deposit.amount_cents) {
+      return { outcome: "ignored", reason: "not_paid_in_full" };
+    }
+    const mine = await db.markDepositPaidByInvoiceNumber(invoiceNumber, {
+      amountCents: deposit.amount_cents,
+      currency: deposit.currency || "CAD",
+    });
+    if (mine) await db.recordHelcimDepositOrderError(invoiceNumber, FOUND_LATE);
+    return { outcome: mine ? "needs_person" : "ignored" };
+  }
+
+  // A person pressed "Put on account now" on a failed deposit. Only the
+  // reasons above qualify; anything vaguer might already have an order.
+  async function retryRefused(id) {
+    for (const reason of CAN_PUT_ON_ACCOUNT) {
+      const row = await db.claimDepositRetry(id, "order_failed", reason);
+      if (row) return finishDeposit(row);
+    }
+    return { outcome: "not_waiting" };
   }
 
   // DORMANT BACKUP: the Stripe Checkout completion handler, kept so Stripe
@@ -302,7 +474,23 @@ function createDepositService({ db, payments, shopifyOrders, storeCredit, sms, l
     await issueStoreCredit(order.id);
   }
 
-  return { sendPaymentLink, handleCardTransaction, handleStripeCheckoutCompleted };
+  return {
+    sendPaymentLink,
+    handleCardTransaction,
+    handleStripeCheckoutCompleted,
+    putOnAccount,
+    retryHeldDeposits,
+    retryRefused,
+    flagLateLink,
+  };
 }
 
-module.exports = { createDepositService, DepositError, DUPLICATE_WINDOW_SECONDS, formatDollars };
+module.exports = {
+  createDepositService,
+  DepositError,
+  DUPLICATE_WINDOW_SECONDS,
+  REFUSED_FOR_PERMISSION,
+  FOUND_LATE,
+  CAN_PUT_ON_ACCOUNT,
+  formatDollars,
+};

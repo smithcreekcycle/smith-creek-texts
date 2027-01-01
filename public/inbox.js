@@ -105,7 +105,7 @@
   }
 
   function money(cents) {
-    return cents == null ? "" : "$" + (cents / 100).toFixed(2);
+    return cents == null ? "" : "$" + (cents / 100).toFixed(2).replace(/\B(?=(\d{3})+\.)/g, ",");
   }
 
   function firstName(name) {
@@ -161,7 +161,7 @@
     if (state.filter !== "all") params.set("filter", state.filter);
     if (state.phone) params.set("phone", state.phone);
     var q = params.toString();
-    window.history.replaceState(null, "", "/inbox" + (q ? "?" + q : ""));
+    window.history.replaceState(window.history.state, "", "/inbox" + (q ? "?" + q : ""));
   }
 
   // ---- Conversation list ----
@@ -214,7 +214,10 @@
       span.textContent = n ? String(n) : "";
     });
     var badge = document.querySelector('[data-badge="inbox"]');
-    if (badge) badge.textContent = state.counts.needsReply ? state.counts.needsReply + " new" : "";
+    if (badge) {
+      badge.textContent = state.counts.needsReply ? state.counts.needsReply + " new" : "";
+      badge.setAttribute("data-n", state.counts.needsReply || "");
+    }
     document.title =
       (state.counts.needsReply ? "(" + state.counts.needsReply + ") " : "") + "Inbox - Smith Creek Texts";
   }
@@ -267,8 +270,17 @@
   var side = document.getElementById("side-pane");
   var refs = {};
 
+  // On a phone one pane shows at a time, so opening a conversation or the
+  // customer panel is a step the Back gesture should undo, not a reason to
+  // leave the app.
+  var onePane = window.matchMedia("(max-width: 760px)");
+
   function openConversation(phone) {
     if (phone === state.phone && state.thread) return;
+    if (onePane.matches && !root.classList.contains("show-thread")) {
+      window.history.pushState({ pane: "thread" }, "", window.location.href);
+    }
+    window.dispatchEvent(new window.CustomEvent("conversationopen", { detail: phone }));
     state.phone = phone;
     state.thread = null;
     state.threadKey = "";
@@ -302,6 +314,7 @@
           type: "button",
           className: "btn btn-small side-toggle",
           onclick: function () {
+            if (onePane.matches) window.history.pushState({ pane: "side" }, "", window.location.href);
             root.classList.add("show-side");
           },
           text: "Customer",
@@ -319,9 +332,34 @@
   }
 
   function closeConversation() {
+    if (window.history.state && window.history.state.pane) window.history.back();
+    else showList();
+  }
+
+  function closeSide() {
+    if (window.history.state && window.history.state.pane === "side") window.history.back();
+    else root.classList.remove("show-side");
+  }
+
+  // Back to the list. The conversation is let go of, so a text that arrives
+  // now shows as unread instead of being quietly marked read.
+  function showList() {
     root.classList.remove("show-thread");
     root.classList.remove("show-side");
+    if (!onePane.matches) return;
+    clearTimeout(threadTimer);
+    state.phone = null;
+    state.thread = null;
+    updateUrl();
+    loadList();
   }
+
+  window.addEventListener("popstate", function (e) {
+    var pane = e.state && e.state.pane;
+    if (pane === "side") return;
+    if (pane === "thread") root.classList.remove("show-side");
+    else if (root.classList.contains("show-thread")) showList();
+  });
 
   var threadTimer = null;
   function loadThread(first) {
@@ -1046,9 +1084,7 @@
         type: "button",
         className: "btn btn-small side-close",
         text: "Close",
-        onclick: function () {
-          root.classList.remove("show-side");
-        },
+        onclick: closeSide,
       }),
     );
     var t = state.thread;
@@ -1097,6 +1133,8 @@
     if (c && !c.error) {
       store.appendChild(kv("Orders so far", String(c.orders)));
       if (c.spentCents != null) store.appendChild(kv("Spent", money(c.spentCents)));
+      // Deposits live here: what they can put toward their next bill.
+      if (c.storeCreditCents) store.appendChild(kv("On account (store credit)", money(c.storeCreditCents)));
       if (c.lastOrder) {
         store.appendChild(el("div", { className: "side-label", text: "Last order" }));
         var lo = c.lastOrder;
@@ -1279,7 +1317,16 @@
   }
   loadList();
   var startPhone = params.get("phone");
-  if (startPhone && /^\+\d{8,15}$/.test(startPhone)) openConversation(startPhone);
+  if (params.get("new") === "1") {
+    updateUrl();
+    openNewText();
+  }
+  if (startPhone && /^\+\d{8,15}$/.test(startPhone)) {
+    // Opened straight into a conversation (an alert was tapped): put the
+    // list underneath it, so Back goes there.
+    if (onePane.matches) window.history.replaceState(null, "", "/inbox");
+    openConversation(startPhone);
+  }
   document.addEventListener("visibilitychange", function () {
     if (!document.hidden) {
       loadList();

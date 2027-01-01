@@ -12,8 +12,8 @@ as the app changes. If you're reviewing this codebase, start here.
   it is not the thing that keeps people out - the login is. A
   `GEO_RESTRICT_ENABLED=false` kill switch exists in case the geo-IP
   database ever misfires and locks everyone out.
-- **Who can log in**: exactly one address, `info@smithcreekcycle.ca`
-  (`ALLOWED_LOGIN_EMAIL`). Login is passwordless: a single-use, 15-minute,
+- **Who can log in**: the addresses in `ALLOWED_LOGIN_EMAILS` (info@,
+  manager@ and service@smithcreekcycle.ca by default). Login is passwordless: a single-use, 15-minute,
   256-bit random token is emailed as a link. Only a SHA-256 hash of the
   token is stored. The token is consumed atomically in SQL (`UPDATE ...
   WHERE used_at IS NULL AND expires_at > now() RETURNING ...`) so two
@@ -85,9 +85,64 @@ The rules that decide whether a deposit is "paid" live in one file,
 - **Accidental double-sends are stopped.** The same amount to the same
   number within two minutes needs an explicit confirmation.
 
+- **Held, not lost, when Shopify says no.** If Shopify refuses the deposit
+  order outright (a permission not approved yet), nothing was created, so
+  the deposit is held and retried every 5 minutes. Any vaguer failure is
+  never retried automatically.
+
+## Card payments that aren't text links
+
+The shop's terminal uses the same processor, so the app hears about every
+in-store card sale. `src/cardPayments.js` decides what each one is
+(`test/cardPayments.test.js`).
+
+- **Only one case credits a customer without a person**: the processor's own
+  invoice says "deposit", and the phone or email on it belongs to exactly one
+  Shopify customer. No match, or two, goes to a person.
+- **Nothing older than three days is credited without a person**, whatever it
+  says, because it may already have been settled by hand at pickup.
+- **A guess is only ever a suggestion.** The name on a card, or an unpaid
+  order rung up at the same moment, fills in the customer box; a person still
+  presses the button. That's logged with who pressed it.
+- **Once per card transaction.** Unique indexes on the transaction id and the
+  invoice number mean two people pressing at once, a webhook and the sweep,
+  or a replay can only produce one deposit.
+- **No double credit with POS.** A payment that says it's a deposit waits 10
+  minutes and checks whether the same deposit was rung up in POS, which
+  credits it by its own route.
+- **The browser can't choose the amount.** It sends a transaction id and a
+  customer id; the amount comes from the processor, and the customer is
+  looked up in Shopify again.
+- **What's stored**: transaction id, invoice number, amount, time and the
+  name on the card. Never a card number, not even the digits the processor
+  returns.
+- A card refunded at the processor doesn't take the credit back by itself.
+  Refund the deposit order in Shopify as well.
+
+## The phone app and its alerts
+
+- **Nothing about customers is saved on the phone.** The service worker keeps
+  only the offline page, the stylesheet and the icon. Every page comes from
+  the server and needs the login.
+- **Alerts are encrypted for one phone** before they leave the server (Web
+  Push, RFC 8291). The push service delivers them without being able to read
+  them.
+- **Turning alerts on needs a logged-in session and the CSRF token**, and
+  they follow that login: after 5 days an alert only says something is new,
+  logging out removes the phone, and an address taken off the allowed list
+  gets nothing.
+- **The server only posts to real push services** (`isPushEndpoint`: Google,
+  Mozilla, Apple, Microsoft over https), so a made-up address can't be used
+  to make it call something else.
+- **Anyone holding an unlocked, logged-in phone can read the inbox.** Use a
+  screen lock. If a phone is lost, changing `APP_SECRET` in Render logs
+  everyone out; alerts stop showing names within 5 days of its last login.
+- The manifest, service worker and offline page are public and contain no
+  shop data.
+
 ## Deposits held as store credit
 
-A deposit - taken by text link or rung up in Shopify POS - ends up as store
+A deposit - by text link, by card, or rung up in Shopify POS - ends up as store
 credit on the customer's Shopify profile. This is the only place the app
 changes a balance, and all of it is in `src/storeCredit.js`
 (`test/storeCredit.test.js`).
@@ -315,9 +370,10 @@ pages shown to staff carry a short reason, never an upstream response body.
   delay.
 - **Shopify permissions.** Deposits need `read_orders`, `write_orders`,
   `read_customers`, `write_customers`,
-  `write_store_credit_account_transactions`, and `read_all_orders` (to read
-  a deposit order more than 60 days old when it's refunded). Until they're
-  approved, deposits are recorded and flagged, not credited.
+  `write_store_credit_account_transactions`, `read_store_credit_accounts`
+  (to show the balance), and `read_all_orders` (to read a deposit order more
+  than 60 days old when it's refunded). Until they're approved, deposits are
+  held and the payments page says what's missing.
 - **Chargebacks.** A card dispute on a deposit isn't a refund in Shopify's
   eyes, so the store credit stays until someone removes it by hand.
 - **Not yet run against the live store.** The store credit and order calls

@@ -74,7 +74,94 @@ async function findOrCreateCustomerByPhone(phone) {
   }
 }
 
+// Every customer these contact details belong to (usually none or one). Only
+// exact matches count: Shopify's search is looser than that.
+async function findCustomersByContact({ phones = [], email = null }) {
+  const wantedPhones = new Set(phones.map(normalizePhone).filter(Boolean));
+  // The address goes inside a search query, so only plain ones are used.
+  const wantedEmail = /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}$/.test(String(email || ""))
+    ? String(email).toLowerCase()
+    : null;
+  const terms = [...wantedPhones].map((p) => `phone:${p}`);
+  if (wantedEmail) terms.push(`email:"${wantedEmail}"`);
+  if (terms.length === 0) return [];
+  const data = await adminGraphQL(
+    `query CustomersByContact($q: String!) {
+      customers(first: 10, query: $q) {
+        nodes { id displayName defaultPhoneNumber { phoneNumber } defaultEmailAddress { emailAddress } }
+      }
+    }`,
+    { q: terms.join(" OR ") },
+  );
+  return ((data.customers && data.customers.nodes) || [])
+    .map((c) => ({
+      id: c.id,
+      name: c.displayName || null,
+      phone: c.defaultPhoneNumber ? normalizePhone(c.defaultPhoneNumber.phoneNumber) : null,
+      email: c.defaultEmailAddress ? String(c.defaultEmailAddress.emailAddress || "").toLowerCase() : null,
+    }))
+    .filter((c) => (c.phone && wantedPhones.has(c.phone)) || (wantedEmail && c.email === wantedEmail))
+    .map(({ id, name, phone }) => ({ id, name, phone }));
+}
+
 // ---- Orders ----------------------------------------------------------------
+
+// Payments Shopify took itself, or that never touched the card terminal.
+// They can't be the other half of a terminal payment.
+const NOT_TERMINAL_GATEWAYS = new Set(["shopify_payments", "shopify_store_credit", "gift_card", "paypal"]);
+
+// Orders sold within `windowMs` of a moment, with each payment on them that
+// could have gone through the card terminal. POS has no tender for the
+// terminal, so those show up as "cash" and the like.
+async function listSalesAround({ at, windowMs, depositSku }) {
+  const from = new Date(at.getTime() - windowMs).toISOString();
+  const to = new Date(at.getTime() + windowMs).toISOString();
+  const data = await adminGraphQL(
+    `query SalesAround($q: String!) {
+      orders(first: 100, query: $q, sortKey: PROCESSED_AT) {
+        nodes {
+          id name test cancelledAt processedAt displayFinancialStatus
+          customer { id displayName }
+          totalOutstandingSet { shopMoney { amount } }
+          transactions(first: 20) { id kind status gateway amountSet { shopMoney { amount } } }
+          lineItems(first: 20) { nodes { sku } }
+        }
+      }
+    }`,
+    { q: `processed_at:>='${from}' processed_at:<='${to}'` },
+  );
+  const cents = (bag) => parseMoneyToCents(bag && bag.shopMoney && bag.shopMoney.amount);
+  const wanted = String(depositSku || "").toUpperCase();
+  return ((data.orders && data.orders.nodes) || [])
+    .filter((o) => !o.test && !o.cancelledAt)
+    .map((o) => ({
+      id: o.id,
+      name: o.name,
+      at: o.processedAt,
+      customer: o.customer ? { id: o.customer.id, name: o.customer.displayName || null } : null,
+      owingCents: cents(o.totalOutstandingSet) || 0,
+      hasDeposit: ((o.lineItems && o.lineItems.nodes) || []).some(
+        (l) => String(l.sku || "").trim().toUpperCase() === wanted,
+      ),
+      payments: terminalPayments(o),
+    }));
+
+  function terminalPayments(o) {
+    const mine = (o.transactions || [])
+      .filter((t) => t.status === "SUCCESS" && !NOT_TERMINAL_GATEWAYS.has(t.gateway))
+      .map((t) => ({ ref: t.id, kind: t.kind, cents: cents(t.amountSet) }))
+      .filter((t) => t.cents != null);
+    const taken = mine.filter((t) => t.kind === "SALE" || t.kind === "CAPTURE");
+    const list = taken.map(({ ref, cents: c }) => ({ ref, cents: c }));
+    // A sale corrected at the till (rung at 798, 63 taken back) went through
+    // the terminal for what was left.
+    const refunded = mine.filter((t) => t.kind === "REFUND").reduce((sum, t) => sum + t.cents, 0);
+    const net = taken.reduce((sum, t) => sum + t.cents, 0) - refunded;
+    if (refunded > 0 && net > 0) list.push({ ref: `${o.id}#net`, cents: net });
+    return list;
+  }
+}
+
 
 // Records a deposit that was already paid through a text payment link as a
 // paid Shopify order, so it sits in the customer's order history next to
@@ -83,7 +170,21 @@ async function findOrCreateCustomerByPhone(phone) {
 // reports and in the books), and that SKU is what storeCredit.js looks for
 // when it puts the money on the customer's account. Non-taxable: tax is
 // charged on the full price when the goods are actually sold.
-async function createDepositOrder({ customerId, amountCents, note, depositSku, provider, providerReference }) {
+//
+// `method` is how it was paid: "text_link", or "card" for a payment taken on
+// the terminal or in the processor and put on account afterwards. That
+// customer already has the terminal's receipt, possibly from weeks ago, so
+// Shopify doesn't email them another.
+async function createDepositOrder({
+  customerId,
+  amountCents,
+  note,
+  depositSku,
+  provider,
+  providerReference,
+  method = "text_link",
+}) {
+  const byCard = method === "card";
   const amount = centsToAmount(amountCents);
   const money = { shopMoney: { amount, currencyCode: CURRENCY } };
   const line = {
@@ -98,8 +199,8 @@ async function createDepositOrder({ customerId, amountCents, note, depositSku, p
 
   const order = {
     currency: CURRENCY,
-    note: `Deposit paid by text payment link (${provider} reference ${providerReference})${note ? ` - ${note}` : ""}`,
-    tags: ["customer-deposit", "deposit-by-text"],
+    note: `Deposit paid by ${byCard ? "card" : "text payment link"} (${provider} reference ${providerReference})${note ? ` - ${note}` : ""}`,
+    tags: ["customer-deposit", byCard ? "deposit-by-card" : "deposit-by-text"],
     lineItems: [line],
     transactions: [{ kind: "SALE", status: "SUCCESS", gateway: provider, amountSet: money }],
   };
@@ -112,7 +213,7 @@ async function createDepositOrder({ customerId, amountCents, note, depositSku, p
         userErrors { field message }
       }
     }`,
-    { order, options: { sendReceipt: true, sendFulfillmentReceipt: false } },
+    { order, options: { sendReceipt: !byCard, sendFulfillmentReceipt: false } },
   );
   const result = data.orderCreate;
   if (!result || !result.order) {
@@ -241,6 +342,8 @@ module.exports = {
   findCustomerByPhone,
   createCustomerForPhone,
   findOrCreateCustomerByPhone,
+  findCustomersByContact,
+  listSalesAround,
   createDepositOrder,
   summarizeOrder,
   getDepositOrder,

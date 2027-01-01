@@ -236,6 +236,66 @@ async function initSchema() {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )
   `);
+  // ---- Card payments taken outside a text link (see cardPayments.js) -------
+  // A deposit can now belong to a customer picked by name, who may have no
+  // phone number on file, and to one specific card transaction.
+  await pool.query(`ALTER TABLE deposits ALTER COLUMN phone DROP NOT NULL`);
+  await pool.query(`ALTER TABLE deposits ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'text_link'`);
+  await pool.query(`ALTER TABLE deposits ADD COLUMN IF NOT EXISTS customer_id TEXT`);
+  await pool.query(`ALTER TABLE deposits ADD COLUMN IF NOT EXISTS customer_name TEXT`);
+  await pool.query(`ALTER TABLE deposits ADD COLUMN IF NOT EXISTS card_transaction_id TEXT`);
+  // One deposit per card transaction, whoever or whatever asks.
+  await pool.query(`
+    CREATE UNIQUE INDEX IF NOT EXISTS deposits_card_transaction_id_idx
+      ON deposits (card_transaction_id) WHERE card_transaction_id IS NOT NULL
+  `);
+  // Every approved card payment the processor tells us about that didn't
+  // come from a text link, and what it turned out to be: an ordinary sale
+  // (matched to its Shopify order), a deposit, or a question for a person.
+  // No card numbers, only the name on the card.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS card_payments (
+      transaction_id TEXT PRIMARY KEY,
+      invoice_number TEXT,
+      amount_cents INTEGER NOT NULL,
+      card_name TEXT,
+      paid_at TIMESTAMPTZ NOT NULL,
+      state TEXT NOT NULL DEFAULT 'waiting',
+      says_deposit BOOLEAN NOT NULL DEFAULT false,
+      note TEXT,
+      matched_ref TEXT,
+      matched_order_name TEXT,
+      suggested_customer_id TEXT,
+      suggested_customer_name TEXT,
+      suggested_why TEXT,
+      decided_by TEXT,
+      notified_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS card_payments_state_idx ON card_payments (state, paid_at)`);
+  // One Shopify payment explains one card payment. Two $21 sales in an
+  // afternoon need two card payments.
+  await pool.query(`
+    CREATE UNIQUE INDEX IF NOT EXISTS card_payments_matched_ref_idx
+      ON card_payments (matched_ref) WHERE matched_ref IS NOT NULL
+  `);
+  // ---- Phones that get alerts (see push.js) ---------------------------------
+  // One row per installed phone or browser. `session_expires_at` is when that
+  // phone's login runs out: after it, alerts stop carrying names and messages.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      endpoint TEXT PRIMARY KEY,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      email TEXT NOT NULL,
+      device TEXT,
+      session_expires_at TIMESTAMPTZ NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      last_sent_at TIMESTAMPTZ
+    )
+  `);
   // Single-use magic-link login tokens. Rows are cheap to accumulate; the
   // table stays tiny, so old ones aren't pruned.
   await pool.query(`
@@ -535,6 +595,18 @@ async function setSetting(key, value) {
      ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = now()`,
     [key, String(value)],
   );
+}
+
+// Stores a value only if the key has none yet, and returns whichever value is
+// there afterwards. Two copies of the app starting at once agree on one.
+async function getOrCreateSetting(key, value) {
+  if (!pool) return null;
+  await pool.query(`INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING`, [
+    key,
+    String(value),
+  ]);
+  const row = await getSetting(key);
+  return row ? row.value : null;
 }
 
 // Flags a conversation for staff follow-up. It shows under "Needs reply"
@@ -856,6 +928,230 @@ async function recordHelcimDepositOrderError(helcimInvoiceNumber, message) {
   ]);
 }
 
+// The money is in and Shopify definitely did NOT take the order (a missing
+// permission, say), so it is safe to try again by itself later.
+async function holdDepositForRetry(id, message) {
+  if (!pool) return;
+  await pool.query(`UPDATE deposits SET status = 'order_retry', error_message = $2 WHERE id = $1`, [
+    id,
+    String(message || "").slice(0, 500),
+  ]);
+}
+
+async function getDepositsToRetry({ limit = 20 } = {}) {
+  if (!pool) return [];
+  const { rows } = await pool.query(`SELECT * FROM deposits WHERE status = 'order_retry' ORDER BY id LIMIT $1`, [limit]);
+  return rows;
+}
+
+// Takes one held deposit back to 'paid' so exactly one caller retries it.
+// `from` is the status it must still be in.
+// `onlyIfError`, if given, is the exact reason it must have failed for.
+async function claimDepositRetry(id, from, onlyIfError = null) {
+  if (!pool) return null;
+  const { rows } = await pool.query(
+    `UPDATE deposits SET status = 'paid', error_message = NULL
+     WHERE id = $1 AND status = $2 AND shopify_order_id IS NULL AND ($3::text IS NULL OR error_message = $3::text)
+     RETURNING *`,
+    [id, from, onlyIfError],
+  );
+  return rows[0] || null;
+}
+
+async function recordDepositOrderById(id, { shopifyOrderId, shopifyOrderName }) {
+  if (!pool) return;
+  await pool.query(`UPDATE deposits SET shopify_order_id = $2, shopify_order_name = $3 WHERE id = $1`, [
+    id,
+    shopifyOrderId,
+    shopifyOrderName,
+  ]);
+}
+
+async function recordDepositOrderErrorById(id, message) {
+  if (!pool) return;
+  await pool.query(`UPDATE deposits SET status = 'order_failed', error_message = $2 WHERE id = $1`, [
+    id,
+    String(message || "").slice(0, 500),
+  ]);
+}
+
+// Claims a card payment as a deposit for a customer. The unique indexes on
+// the transaction and the invoice number mean only one call can ever win;
+// everyone else gets null and must not go on to create an order.
+async function claimCardDeposit({ transactionId, invoiceNumber, customerId, customerName, phone, amountCents, note }) {
+  if (!pool) return null;
+  const { rows } = await pool.query(
+    `INSERT INTO deposits
+       (provider, source, card_transaction_id, helcim_invoice_number, customer_id, customer_name, phone,
+        amount_cents, currency, note, status, paid_at)
+     VALUES ('helcim', 'card', $1, $2, $3, $4, $5, $6, 'CAD', $7, 'paid', now())
+     ON CONFLICT DO NOTHING
+     RETURNING *`,
+    [
+      transactionId,
+      invoiceNumber || null,
+      customerId,
+      customerName || null,
+      phone || null,
+      amountCents,
+      note || null,
+    ],
+  );
+  return rows[0] || null;
+}
+
+// ---- Card payments taken outside a text link -----------------------------------
+
+// Records a payment the first time it's seen. Returns true if it's new.
+async function addCardPayment({ transactionId, invoiceNumber, amountCents, cardName, paidAt, saysDeposit, note }) {
+  if (!pool) return false;
+  const { rowCount } = await pool.query(
+    `INSERT INTO card_payments (transaction_id, invoice_number, amount_cents, card_name, paid_at, says_deposit, note)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     ON CONFLICT (transaction_id) DO NOTHING`,
+    [transactionId, invoiceNumber || null, amountCents, cardName || null, paidAt, Boolean(saysDeposit), note || null],
+  );
+  return rowCount > 0;
+}
+
+async function getCardPayment(transactionId) {
+  if (!pool) return null;
+  const { rows } = await pool.query(`SELECT * FROM card_payments WHERE transaction_id = $1`, [transactionId]);
+  return rows[0] || null;
+}
+
+async function getKnownCardPaymentIds(ids) {
+  if (!pool || ids.length === 0) return new Set();
+  const { rows } = await pool.query(`SELECT transaction_id FROM card_payments WHERE transaction_id = ANY($1::text[])`, [
+    ids,
+  ]);
+  return new Set(rows.map((r) => r.transaction_id));
+}
+
+// Payments still worth checking against Shopify: everything undecided, and
+// anything flagged in the last `hours` in case the sale was rung in late.
+async function getCardPaymentsToCheck({ hours, limit = 40 }) {
+  if (!pool) return [];
+  const { rows } = await pool.query(
+    `SELECT * FROM card_payments
+     WHERE state = 'waiting' OR (state = 'no_sale' AND paid_at > now() - make_interval(hours => $1))
+     ORDER BY paid_at LIMIT $2`,
+    [hours, limit],
+  );
+  return rows;
+}
+
+// Marks a payment as an ordinary sale. Fails quietly (false) if that
+// Shopify payment already explains a different card payment.
+async function matchCardPaymentToSale(transactionId, { ref, orderName }) {
+  if (!pool) return false;
+  try {
+    const { rowCount } = await pool.query(
+      `UPDATE card_payments SET state = 'sale', matched_ref = $2, matched_order_name = $3, updated_at = now()
+       WHERE transaction_id = $1 AND state IN ('waiting', 'no_sale')`,
+      [transactionId, ref, orderName || null],
+    );
+    return rowCount > 0;
+  } catch (err) {
+    if (err && err.code === "23505") return false;
+    throw err;
+  }
+}
+
+async function getTakenSaleRefs(refs) {
+  if (!pool || refs.length === 0) return new Set();
+  const { rows } = await pool.query(`SELECT matched_ref FROM card_payments WHERE matched_ref = ANY($1::text[])`, [refs]);
+  return new Set(rows.map((r) => r.matched_ref));
+}
+
+// Moves a payment to a state that waits on a person, with a best guess at
+// whose it is.
+async function flagCardPayment(transactionId, { state, customerId, customerName, why }) {
+  if (!pool) return;
+  if (state !== "needs_customer" && state !== "no_sale") throw new Error(`Can't flag a card payment as '${state}'`);
+  await pool.query(
+    `UPDATE card_payments
+     SET state = $2, suggested_customer_id = $3, suggested_customer_name = $4, suggested_why = $5, updated_at = now()
+     WHERE transaction_id = $1 AND state IN ('waiting', 'no_sale', 'needs_customer')`,
+    [transactionId, state, customerId || null, customerName || null, why || null],
+  );
+}
+
+// Settles a payment for good: 'deposit' (on someone's account) or 'sale'
+// (staff say it isn't a deposit).
+async function settleCardPayment(transactionId, { state, by }) {
+  if (!pool) return false;
+  if (state !== "deposit" && state !== "sale") throw new Error(`Can't settle a card payment as '${state}'`);
+  const { rowCount } = await pool.query(
+    `UPDATE card_payments SET state = $2, decided_by = $3, updated_at = now()
+     WHERE transaction_id = $1 AND state IN ('waiting', 'no_sale', 'needs_customer')`,
+    [transactionId, state, by || null],
+  );
+  return rowCount > 0;
+}
+
+// True for the one caller that should send the alert about this payment.
+async function claimCardPaymentAlert(transactionId) {
+  if (!pool) return false;
+  const { rowCount } = await pool.query(
+    `UPDATE card_payments SET notified_at = now() WHERE transaction_id = $1 AND notified_at IS NULL`,
+    [transactionId],
+  );
+  return rowCount > 0;
+}
+
+async function getCardPaymentsForStaff() {
+  if (!pool) return [];
+  const { rows } = await pool.query(
+    `SELECT * FROM card_payments WHERE state IN ('needs_customer', 'no_sale') ORDER BY paid_at DESC LIMIT 50`,
+  );
+  return rows;
+}
+
+// ---- Phones that get alerts ------------------------------------------------------
+
+const MAX_PHONES = 20;
+
+async function savePushSubscription({ endpoint, p256dh, auth, email, device, sessionExpiresAt }) {
+  if (!pool) return;
+  await pool.query(
+    `INSERT INTO push_subscriptions (endpoint, p256dh, auth, email, device, session_expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (endpoint) DO UPDATE
+       SET p256dh = $2, auth = $3, email = $4, device = $5, session_expires_at = $6`,
+    [endpoint, p256dh, auth, email, device || null, sessionExpiresAt],
+  );
+  // A shop has a handful of phones. Keep the newest, drop the rest.
+  await pool.query(
+    `DELETE FROM push_subscriptions WHERE endpoint NOT IN
+       (SELECT endpoint FROM push_subscriptions ORDER BY created_at DESC LIMIT ${MAX_PHONES})`,
+  );
+}
+
+async function getPushSubscriptions() {
+  if (!pool) return [];
+  const { rows } = await pool.query(`SELECT * FROM push_subscriptions ORDER BY created_at`);
+  return rows;
+}
+
+async function getPushSubscription(endpoint) {
+  if (!pool) return null;
+  const { rows } = await pool.query(`SELECT * FROM push_subscriptions WHERE endpoint = $1`, [endpoint]);
+  return rows[0] || null;
+}
+
+async function deletePushSubscription(endpoint) {
+  if (!pool) return;
+  await pool.query(`DELETE FROM push_subscriptions WHERE endpoint = $1`, [endpoint]);
+}
+
+async function markPushSent(endpoint) {
+  if (!pool) return;
+  await pool.query(`UPDATE push_subscriptions SET last_sent_at = now() WHERE endpoint = $1`, [endpoint]);
+}
+
+// ---- Deposits list ---------------------------------------------------------------
+
 // Payment links, newest first, each with the store-credit state of the
 // Shopify order it produced (if it got that far).
 async function getRecentDeposits() {
@@ -1127,6 +1423,28 @@ module.exports = {
   getConsent,
   getSetting,
   setSetting,
+  getOrCreateSetting,
+  holdDepositForRetry,
+  getDepositsToRetry,
+  claimDepositRetry,
+  recordDepositOrderById,
+  recordDepositOrderErrorById,
+  claimCardDeposit,
+  addCardPayment,
+  getCardPayment,
+  getKnownCardPaymentIds,
+  getCardPaymentsToCheck,
+  matchCardPaymentToSale,
+  getTakenSaleRefs,
+  flagCardPayment,
+  settleCardPayment,
+  claimCardPaymentAlert,
+  getCardPaymentsForStaff,
+  savePushSubscription,
+  getPushSubscriptions,
+  getPushSubscription,
+  deletePushSubscription,
+  markPushSent,
   setThreadFollowup,
   getFeedbackRequest,
   addFeedbackRequest,

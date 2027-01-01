@@ -5,7 +5,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { createDepositService, DepositError } = require("../src/deposits");
+const { createDepositService, DepositError, FOUND_LATE } = require("../src/deposits");
 
 const PHONE = "+12505551234";
 const quiet = { log() {}, warn() {}, error() {} };
@@ -479,4 +479,133 @@ test("invoice numbers match regardless of letter case", async () => {
   const world = await worldWithPaidDeposit();
   world.transactions["777"].invoiceNumber = "inv1001";
   assert.equal((await world.service.handleCardTransaction("777")).outcome, "paid");
+});
+
+// ---- Deposits Shopify won't take yet, and deposits that didn't start as a link ----
+
+const refused = (code = "ACCESS_DENIED") =>
+  Object.assign(new Error(`Shopify rejected the request (${code})`), { applied: "no", retryable: false, code });
+
+// The by-id half of the deposits table, as db.js has it.
+function addRows(world) {
+  let id = 0;
+  Object.assign(world.db, {
+    async claimCardDeposit(d) {
+      if (world.rows.some((r) => r.card_transaction_id === d.transactionId)) return null;
+      const row = {
+        id: ++id,
+        source: "card",
+        card_transaction_id: d.transactionId,
+        helcim_invoice_number: d.invoiceNumber,
+        customer_id: d.customerId,
+        customer_name: d.customerName,
+        phone: d.phone,
+        amount_cents: d.amountCents,
+        note: d.note,
+        status: "paid",
+      };
+      world.rows.push(row);
+      return { ...row };
+    },
+    async holdDepositForRetry(rowId, message) {
+      Object.assign(world.rows.find((r) => r.id === rowId), { status: "order_retry", error_message: message });
+    },
+    async getDepositsToRetry() {
+      return world.rows.filter((r) => r.status === "order_retry").map((r) => ({ ...r }));
+    },
+    async claimDepositRetry(rowId, from, onlyIfError = null) {
+      const row = world.rows.find((r) => r.id === rowId && r.status === from && !r.shopify_order_id);
+      if (!row || (onlyIfError && row.error_message !== onlyIfError)) return null;
+      row.status = "paid";
+      return { ...row };
+    },
+    async recordDepositOrderById(rowId, o) {
+      Object.assign(world.rows.find((r) => r.id === rowId), { shopify_order_id: o.shopifyOrderId });
+    },
+    async recordDepositOrderErrorById(rowId, message) {
+      Object.assign(world.rows.find((r) => r.id === rowId), { status: "order_failed", error_message: message });
+    },
+  });
+  return world;
+}
+const card = { transactionId: "9", invoiceNumber: "INV9", amountCents: 100000, customerId: "gid://shopify/Customer/5", customerName: "Alan", note: "Wild" };
+
+test("a card deposit becomes one order and one credit for the chosen customer, however often it's asked for", async () => {
+  const world = addRows(makeWorld());
+  assert.equal((await world.service.putOnAccount(card)).outcome, "on_account");
+  assert.equal((await world.service.putOnAccount(card)).outcome, "already_on_account");
+  assert.equal(world.orders.length, 1);
+  assert.equal(world.orders[0].customerId, card.customerId);
+  assert.equal(world.orders[0].method, "card");
+  assert.equal(world.reconciled.length, 1);
+});
+
+test("a deposit Shopify refuses for a missing permission waits, then finishes by itself once allowed", async () => {
+  let allowed = false;
+  const world = addRows(makeWorld());
+  const create = world.shopifyOrders.createDepositOrder;
+  world.shopifyOrders.createDepositOrder = async (a) => {
+    if (!allowed) throw refused();
+    return create(a);
+  };
+  assert.equal((await world.service.putOnAccount(card)).outcome, "will_retry");
+  assert.deepEqual(await world.service.retryHeldDeposits(), { finished: 0, waiting: 1 });
+  allowed = true;
+  assert.deepEqual(await world.service.retryHeldDeposits(), { finished: 1, waiting: 0 });
+  assert.deepEqual(await world.service.retryHeldDeposits(), { finished: 0, waiting: 0 });
+  assert.equal(world.orders.length, 1);
+});
+
+test("a paid text link refused for a missing permission is held, not written off", async () => {
+  const world = addRows(await worldWithPaidDeposit());
+  world.rows[0].id = 77;
+  world.shopifyOrders.createDepositOrder = async () => {
+    throw refused();
+  };
+  assert.equal((await world.service.handleCardTransaction("777")).outcome, "paid_will_retry");
+  assert.equal(world.rows[0].status, "order_retry");
+});
+
+test("an order that may already exist is never retried by itself", async () => {
+  for (const err of [Object.assign(new Error("timeout"), { applied: "unknown" }), refused("ORDER_CREATE_REFUSED"), new Error("bug")]) {
+    const world = addRows(makeWorld());
+    world.shopifyOrders.createDepositOrder = async () => {
+      throw err;
+    };
+    assert.equal((await world.service.putOnAccount(card)).outcome, "order_failed");
+    assert.deepEqual(await world.service.retryHeldDeposits(), { finished: 0, waiting: 0 });
+    const allowed = err.message.includes("ACCESS_DENIED");
+    assert.equal((await world.service.retryRefused(1)).outcome === "on_account", allowed);
+  }
+});
+
+test("an alert that fails doesn't disturb the deposit", async () => {
+  const world = addRows(makeWorld());
+  const service = createDepositService({
+    db: world.db,
+    payments: world.payments,
+    shopifyOrders: world.shopifyOrders,
+    storeCredit: world.storeCredit,
+    sms: world.sms,
+    alert: async () => {
+      throw new Error("push down");
+    },
+    logger: quiet,
+  });
+  assert.equal((await service.putOnAccount(card)).outcome, "on_account");
+});
+
+test("a link paid long ago is flagged without moving money, and a person can finish it once", async () => {
+  const world = addRows(await worldWithPaidDeposit());
+  const row = world.rows[0];
+  row.id = 5;
+  const invoice = Object.values(world.invoices)[0];
+  assert.equal(invoice.status, "PAID");
+  assert.equal((await world.service.flagLateLink({ ...row })).outcome, "needs_person");
+  assert.equal(row.status, "order_failed");
+  assert.equal(row.error_message, FOUND_LATE);
+  assert.equal(world.orders.length, 0);
+  assert.equal((await world.service.retryRefused(5)).outcome, "on_account");
+  assert.equal((await world.service.retryRefused(5)).outcome, "not_waiting");
+  assert.equal(world.orders.length, 1);
 });
