@@ -28,7 +28,9 @@ says so and deploys nothing.
 
 `shopify.app.production.toml` mirrors the app's live settings in the Dev
 Dashboard (name, URL, scopes). A deploy applies whatever is in that file, so
-change scopes there deliberately, never by accident.
+change scopes there deliberately, never by accident. A new scope does
+nothing until it's approved on the store (Settings > Apps > Smith Creek
+Texts).
 
 ## After deploying
 

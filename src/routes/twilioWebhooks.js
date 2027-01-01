@@ -12,7 +12,7 @@ const { maskPhone } = require("../phone");
 // that, so a slow relay can never cost us the reply to Twilio.
 const HUBTIGER_TIMEOUT_MS = 8_000;
 
-function createTwilioWebhookRouter({ db, inbox = null, feedback = null }) {
+function createTwilioWebhookRouter({ db, inbox = null, feedback = null, push = null }) {
   const router = express.Router();
   const verified = security.requireTwilioSignature;
 
@@ -21,7 +21,7 @@ function createTwilioWebhookRouter({ db, inbox = null, feedback = null }) {
     "/webhooks/twilio-sms",
     verified,
     asyncHandler(async (req, res) => {
-      const { From, MessageSid, Body } = req.body || {};
+      const { From, MessageSid, Body, NumMedia } = req.body || {};
       // The message text itself stays out of the logs.
       console.log("Incoming SMS", { from: maskPhone(From), MessageSid });
       // The inbox reads conversations live from Twilio; tell it to look again.
@@ -45,6 +45,10 @@ function createTwilioWebhookRouter({ db, inbox = null, feedback = null }) {
         }
       }
       res.type("text/xml").send("<Response></Response>");
+
+      // Buzz the shop's phones. Not awaited: push.js never rejects, and Twilio
+      // already has its answer.
+      if (push) push.incomingText({ from: From, body: Body, numMedia: NumMedia, messageSid: MessageSid });
 
       // After Twilio has its answer: if this is a 1-10 reply to a feedback
       // text, record it and send the follow-up. Not awaited, so a slow send
@@ -108,6 +112,7 @@ function createTwilioWebhookRouter({ db, inbox = null, feedback = null }) {
       twiml.say("Thanks, we got your message. Goodbye.");
       twiml.hangup();
       res.type("text/xml").send(twiml.toString());
+      if (push) push.voicemail({ from: From, seconds: parseInt(RecordingDuration, 10) || 0 });
     }),
   );
 

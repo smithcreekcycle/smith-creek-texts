@@ -231,6 +231,12 @@ code {
   font-size: 13px;
   min-height: 38px;
 }
+a.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
 .btn:hover {
   background: var(--grey);
 }
@@ -914,6 +920,86 @@ table.table tr:last-child td {
   border-bottom: none;
 }
 
+/* ---- Card payments waiting to be sorted ---- */
+.pay-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 14px;
+}
+.pay-item {
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--orange);
+  border-radius: 8px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pay-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 20px;
+  font-family: Archivo, Arial, sans-serif;
+}
+.pay-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: auto;
+}
+.pay-form .results[hidden] {
+  display: none;
+}
+.pay-actions,
+.card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ---- The phone app ---- */
+.phone-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: var(--black);
+  color: #fff;
+  padding: 10px 14px;
+  font-size: 14px;
+}
+.phone-bar[hidden] {
+  display: none;
+}
+.phone-bar span {
+  flex: 1 1 auto;
+}
+.phone-bar .btn {
+  flex: none;
+  color: var(--black);
+}
+.phone-bar .link-button {
+  flex: none;
+  color: #bdbdb7;
+}
+.offline {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 24px;
+}
+.nav-icon,
+.nav-short {
+  display: none;
+}
+
 /* ---- Phones and small screens: one pane at a time ---- */
 @media (max-width: 1180px) {
   .inbox {
@@ -934,6 +1020,7 @@ table.table tr:last-child td {
   }
   .side-toggle {
     display: inline-flex;
+    align-items: center;
   }
 }
 @media (min-width: 1181px) {
@@ -943,60 +1030,127 @@ table.table tr:last-child td {
   }
 }
 @media (max-width: 760px) {
+  /* The menu becomes a bar of tabs along the bottom, where a thumb is. */
+  :root {
+    --tabs: calc(58px + env(safe-area-inset-bottom, 0px));
+  }
   .app {
-    flex-direction: column;
+    display: block;
   }
   .sidebar {
-    position: static;
-    height: auto;
-    flex: none;
-    padding: 12px 14px;
-    gap: 10px;
+    position: fixed;
+    inset: auto 0 0 0;
+    z-index: 25;
+    height: var(--tabs);
+    padding: 0 4px env(safe-area-inset-bottom, 0px);
     flex-direction: row;
-    flex-wrap: wrap;
-    align-items: center;
+    gap: 0;
+    overflow: visible;
   }
-  .brand-name {
-    font-size: 14px;
-  }
-  .brand-texts {
-    font-size: 20px;
+  .brand,
+  .connected,
+  .me,
+  .nav-long {
+    display: none;
   }
   .nav {
     flex-direction: row;
-    flex-wrap: wrap;
-    gap: 4px;
+    gap: 0;
     width: 100%;
   }
-  .nav-link {
-    min-height: 36px;
-    font-size: 13px;
-    padding: 0 10px;
-    gap: 6px;
+  .nav-link,
+  .nav-link.active {
+    position: relative;
+    flex: 1 1 0;
+    min-width: 0;
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    padding: 0;
+    border-radius: 0;
+    font-size: 11px;
+    font-weight: 600;
+    background: none;
+    color: #bdbdb7;
   }
-  .connected {
-    display: none;
+  .nav-link.active {
+    color: var(--orange);
   }
-  .me {
+  .nav-icon {
+    display: block;
+    width: 24px;
+    height: 24px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .nav-short {
+    display: block;
+  }
+  .nav-badge:not(:empty),
+  .nav-link:not(.active) .nav-badge:not(:empty) {
+    position: absolute;
+    top: 4px;
+    left: calc(50% + 6px);
+    padding: 1px 6px;
+    font-size: 0;
+    background: var(--orange);
+    color: var(--black);
+  }
+  /* Just the number: there's no room for "5 new". */
+  .nav-badge:not(:empty)::before {
+    content: attr(data-n);
+    font-size: 11px;
+    font-weight: 700;
+  }
+  /* Who's sending, and logging out, live on the Settings screen. */
+  .page-settings .me {
+    display: flex;
+    position: absolute;
+    inset: auto 0 var(--tabs) 0;
     margin: 0;
+    padding: 10px 16px;
     flex-direction: row;
     align-items: center;
-    gap: 10px;
+    gap: 12px;
+    background: #222;
   }
-  .me label {
-    display: none;
-  }
-  .me .link-button {
+  .page-settings .me label {
     white-space: nowrap;
   }
-  .me select {
+  .page-settings .me select {
+    flex: 1 1 auto;
     width: auto;
-    flex: 0 1 160px;
-    padding: 6px 8px;
+    min-height: 40px;
+  }
+  .page-settings .me form {
+    flex: none;
+  }
+  .page-settings .main {
+    padding-bottom: calc(var(--tabs) + 76px);
+  }
+  .main {
+    padding-bottom: var(--tabs);
+  }
+
+  .page-inbox .main {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    height: 100dvh;
   }
   .inbox {
-    grid-template-columns: 1fr;
-    height: calc(100vh - 120px);
+    display: block;
+    flex: 1 1 auto;
+    height: auto;
+    min-height: 0;
+  }
+  .inbox .list-pane,
+  .inbox .thread-pane {
+    height: 100%;
+    border: none;
   }
   .inbox .thread-pane {
     display: none;
@@ -1007,19 +1161,91 @@ table.table tr:last-child td {
   .inbox.show-thread .thread-pane {
     display: flex;
   }
+  /* A conversation gets the whole screen, so the tabs step aside. */
+  .page-inbox:has(.inbox.show-thread) .sidebar {
+    display: none;
+  }
+  .page-inbox:has(.inbox.show-thread) .main {
+    padding-bottom: 0;
+  }
+  .list-head {
+    padding: 16px 16px 10px;
+  }
+  .btn {
+    min-height: 44px;
+  }
+  .btn-small {
+    min-height: 38px;
+  }
+  .filters {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .filter {
+    flex: none;
+    min-height: 36px;
+    padding: 4px 14px;
+  }
+  .convo {
+    padding: 14px 16px;
+  }
   .back {
     display: inline-flex;
+    align-items: center;
+  }
+  .thread-head {
+    padding: 10px 12px;
+    gap: 8px 10px;
+  }
+  .thread-title {
+    flex: 1 1 0;
+  }
+  .thread-title h2 {
+    font-size: 17px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .thread-actions {
+    flex: 1 1 100%;
+  }
+  .thread-actions select {
+    flex: 1 1 auto;
+  }
+  .messages {
+    padding: 14px 12px;
   }
   .msg {
-    max-width: 88%;
+    max-width: 86%;
+  }
+  .composer {
+    padding: 10px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+  .composer textarea {
+    min-height: 48px;
+    resize: none;
+    font-size: 16px;
   }
   .inbox.show-side .side-pane {
     width: 100%;
   }
   .page {
-    padding: 18px;
+    padding: 18px 16px;
+  }
+  .page h1 {
+    font-size: 24px;
   }
   .pop {
     width: min(340px, 86vw);
+  }
+  .pay-list {
+    grid-template-columns: 1fr;
+  }
+  .pay-actions .btn {
+    flex: 1 1 auto;
+  }
+  .toast {
+    bottom: calc(var(--tabs) + 12px);
   }
 }

@@ -69,6 +69,19 @@ const depositActionSchema = z
   // Settling a frozen change is only ever done from a row's own buttons.
   .refine((v) => v.action === "recheck" || Boolean(v.order_id), { message: "Unknown order" });
 
+// "Put on their account" / "Not a deposit" on a card payment.
+const cardPaymentActionSchema = z.object({
+  action: z.enum(["account", "not_deposit"]),
+  transaction_id: z.string().regex(/^\d{1,20}$/),
+  customer_id: z
+    .string()
+    .regex(/^(gid:\/\/shopify\/Customer\/\d{1,20})?$/)
+    .optional(),
+  note: z.string().max(200).optional(),
+});
+
+const depositRetrySchema = z.object({ deposit_id: z.string().regex(/^\d{1,9}$/).transform(Number) });
+
 // Runs a zod schema against req.body and returns either { data } or
 // { error } with a single human-readable message - callers don't need to
 // know anything about zod's own error shape.
@@ -81,4 +94,10 @@ function validate(schema, input) {
   return { error: message };
 }
 
-module.exports = { sendPaymentLinkSchema, depositActionSchema, validate };
+module.exports = {
+  sendPaymentLinkSchema,
+  depositActionSchema,
+  cardPaymentActionSchema,
+  depositRetrySchema,
+  validate,
+};

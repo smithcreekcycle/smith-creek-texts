@@ -7,7 +7,11 @@
 const express = require("express");
 const asyncHandler = require("./asyncHandler");
 
-function createPaymentWebhookRouter({ deposits, payments, stripePayments }) {
+// Answers from deposits.js that mean "a real payment, but not one of our text
+// links": the card terminal, or an invoice made in the processor itself.
+const NOT_A_TEXT_LINK = new Set(["not_a_text_payment_link", "no_invoice_on_transaction"]);
+
+function createPaymentWebhookRouter({ deposits, payments, stripePayments, cardPayments = null, onDelivery = () => {} }) {
   const router = express.Router();
 
   // The live one. The path is deliberately generic: the processor refuses
@@ -41,6 +45,7 @@ function createPaymentWebhookRouter({ deposits, payments, stripePayments }) {
         return res.sendStatus(401);
       }
 
+      onDelivery();
       const event = payments.parseWebhookEvent(req.body);
       if (!event) return res.sendStatus(400);
       if (event.type !== "cardTransaction" || !event.id) {
@@ -48,7 +53,10 @@ function createPaymentWebhookRouter({ deposits, payments, stripePayments }) {
       }
 
       try {
-        const result = await deposits.handleCardTransaction(event.id);
+        let result = await deposits.handleCardTransaction(event.id);
+        if (cardPayments && result.outcome === "ignored" && NOT_A_TEXT_LINK.has(result.reason)) {
+          result = await cardPayments.considerById(event.id);
+        }
         if (result.outcome !== "ignored") {
           console.log("[webhook] card transaction processed", { transactionId: event.id, ...result });
         }

@@ -71,6 +71,25 @@ async function namesForPhones(phones) {
   return result;
 }
 
+// What the customer has to spend: deposits, and any other store credit. Asked
+// for separately so that a permission this app doesn't have yet costs only
+// this line of the panel. Null when it can't be read.
+async function storeCreditCents(customerId) {
+  try {
+    const data = await adminGraphQL(
+      `query StoreCreditBalance($id: ID!) {
+        customer(id: $id) { storeCreditAccounts(first: 5) { nodes { balance { amount currencyCode } } } }
+      }`,
+      { id: customerId },
+    );
+    const nodes = (data.customer && data.customer.storeCreditAccounts && data.customer.storeCreditAccounts.nodes) || [];
+    const cad = nodes.filter((n) => n.balance && n.balance.currencyCode === "CAD");
+    return cad.reduce((sum, n) => sum + (parseMoneyToCents(n.balance.amount) || 0), 0);
+  } catch {
+    return null;
+  }
+}
+
 // Everything the customer panel shows. Null when no customer has this phone.
 async function customerPanel(phone) {
   if (normalizePhone(phone) !== phone) return null;
@@ -93,6 +112,7 @@ async function customerPanel(phone) {
   if (!c) return null;
   nameCache.set(phone, { at: Date.now(), value: { id: c.id, name: c.displayName } });
   const last = c.lastOrder;
+  const creditCents = await storeCreditCents(c.id);
   return {
     id: c.id,
     name: c.displayName,
@@ -100,6 +120,7 @@ async function customerPanel(phone) {
     customerSince: c.createdAt,
     orders: parseInt(c.numberOfOrders || "0", 10) || 0,
     spentCents: parseMoneyToCents(c.amountSpent && c.amountSpent.amount),
+    storeCreditCents: creditCents,
     consent: readConsentNote(c.note),
     adminUrl: adminLink("customers", c.id),
     lastOrder: last
@@ -141,6 +162,33 @@ async function searchCustomers(text) {
   }));
 }
 
+// The one customer whose name is the name on a card. Terminals report it as
+// "VAUGHAN TAYLOR" or "GAYLER PATRICK M" (surname first), online forms as
+// "Taylor Vaughan", so both readings are tried. Null unless exactly one
+// customer fits: this is only ever shown as a suggestion, but two people with
+// the same name shouldn't produce one.
+async function customerByCardName(cardName) {
+  const words = String(cardName || "")
+    .toLowerCase()
+    .replace(/[^\p{L}' -]/gu, " ")
+    .split(/\s+/)
+    .filter((w) => w.replace(/[^\p{L}]/gu, "").length > 1);
+  if (words.length < 2) return null;
+  const [a, b] = words;
+  const data = await adminGraphQL(
+    `query CustomerByCardName($q: String!) {
+      customers(first: 10, query: $q) { nodes { id firstName lastName displayName } }
+    }`,
+    // Letters, apostrophes and hyphens only, inside quotes.
+    { q: `(first_name:"${b}" last_name:"${a}") OR (first_name:"${a}" last_name:"${b}")` },
+  );
+  const same = (x, y) => String(x || "").trim().toLowerCase() === y;
+  const nodes = ((data.customers && data.customers.nodes) || []).filter(
+    (c) => (same(c.firstName, b) && same(c.lastName, a)) || (same(c.firstName, a) && same(c.lastName, b)),
+  );
+  return nodes.length === 1 ? { id: nodes[0].id, name: nodes[0].displayName } : null;
+}
+
 // The customer POS is showing (by its numeric ID): name and the phone number
 // to text. Null if there's no such customer.
 async function customerById(numericId) {
@@ -158,4 +206,11 @@ async function customerById(numericId) {
   return { name: c.displayName || null, phone: raw ? normalizePhone(raw) : null };
 }
 
-module.exports = { namesForPhones, customerPanel, searchCustomers, readConsentNote, customerById };
+module.exports = {
+  namesForPhones,
+  customerPanel,
+  searchCustomers,
+  readConsentNote,
+  customerById,
+  customerByCardName,
+};

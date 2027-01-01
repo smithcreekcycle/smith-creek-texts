@@ -1,5 +1,5 @@
-// Client for the payment processor (Helcim): the three API calls this app
-// makes, plus verification of the webhooks it sends us.
+// Client for the payment processor (Helcim): the API calls this app makes,
+// plus verification of the webhooks it sends us.
 //
 // How a text-a-payment-link deposit works end to end:
 //
@@ -190,6 +190,56 @@ async function createDepositInvoice({ phone, amountCents, note }) {
   };
 }
 
+// The processor stamps transactions in its own time zone (Calgary) with no
+// offset: "2026-12-23 12:20:19". Returns a Date, or null if it can't be read.
+const PROCESSOR_TIME_ZONE = "America/Edmonton";
+function parseProcessorTime(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(String(value || ""));
+  if (!m || m[1] === "0000") return null;
+  const wall = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+  // What the zone's clock reads at a given instant, as if it were UTC.
+  const clockAt = (ms) => {
+    const parts = Object.fromEntries(
+      new Intl.DateTimeFormat("en-CA", {
+        timeZone: PROCESSOR_TIME_ZONE,
+        hourCycle: "h23",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      })
+        .formatToParts(new Date(ms))
+        .map((p) => [p.type, p.value]),
+    );
+    return Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second);
+  };
+  // Two passes settle the offset, including across a clock change.
+  let ms = wall - (clockAt(wall) - wall);
+  ms = wall - (clockAt(ms) - ms);
+  return Number.isNaN(ms) ? null : new Date(ms);
+}
+
+function readTransaction(txn, id) {
+  return {
+    transactionId: id,
+    status: String(txn.status || "").toUpperCase(), // APPROVED | DECLINED
+    type: String(txn.type || "").toLowerCase(), // purchase | preauth | verify
+    amountCents: toCents(txn.amount),
+    currency: String(txn.currency || "").toUpperCase(),
+    invoiceNumber: txn.invoiceNumber ? String(txn.invoiceNumber) : null,
+    customerCode: txn.customerCode ? String(txn.customerCode) : null,
+    // The name on the card. The card number is never read.
+    cardName:
+      String(txn.cardHolderName || "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 80) || null,
+    paidAt: parseProcessorTime(txn.dateCreated),
+  };
+}
+
 // The facts about one card transaction, by the id a webhook handed us.
 async function getCardTransaction(transactionId) {
   const id = String(transactionId == null ? "" : transactionId);
@@ -198,15 +248,43 @@ async function getCardTransaction(transactionId) {
     throw new PaymentProviderError("Webhook carried a malformed transaction id.", { retryable: false });
   }
   const json = await apiRequest("GET", `/card-transactions/${id}`);
-  const txn = json && typeof json === "object" && json.data ? json.data : json;
+  return readTransaction(json && typeof json === "object" && json.data ? json.data : json, id);
+}
+
+// Every card transaction on the account since a date, newest or oldest first
+// as the processor likes. The safety net for a webhook that never arrived.
+async function listCardTransactions({ since, limit = 500 }) {
+  // The API filters by calendar day in its own time zone; a day of slack
+  // covers the difference.
+  const from = new Date(since.getTime() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const json = await apiRequest("GET", `/card-transactions?dateFrom=${from}&limit=${limit}`);
+  const list = Array.isArray(json) ? json : Array.isArray(json.data) ? json.data : [];
+  return list
+    .filter((t) => t && /^\d{1,20}$/.test(String(t.transactionId)))
+    .map((t) => readTransaction(t, String(t.transactionId)));
+}
+
+// The contact details the processor holds for a customer code. Terminal
+// payments get an automatic code with no contact details at all.
+async function getCustomerByCode(customerCode) {
+  const wanted = String(customerCode || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,40}$/.test(wanted)) return null;
+  const json = await apiRequest("GET", `/customers?customerCode=${encodeURIComponent(wanted)}`);
+  const list = Array.isArray(json) ? json : Array.isArray(json.data) ? json.data : [json.data || json];
+  const match = list.find((c) => c && String(c.customerCode || "").toUpperCase() === wanted.toUpperCase());
+  if (!match) return null;
+  const billing = match.billingAddress || {};
   return {
-    transactionId: id,
-    status: String(txn.status || "").toUpperCase(), // APPROVED | DECLINED
-    type: String(txn.type || "").toLowerCase(), // purchase | preauth | verify
-    amountCents: toCents(txn.amount),
-    currency: String(txn.currency || "").toUpperCase(),
-    invoiceNumber: txn.invoiceNumber ? String(txn.invoiceNumber) : null,
+    name: String(match.contactName || match.businessName || "").trim() || null,
+    phones: [match.cellPhone, billing.phone].map((p) => String(p || "").trim()).filter(Boolean),
+    email: String(billing.email || "").trim() || null,
   };
+}
+
+// Whether the API token works at all. Resolves to true or throws.
+async function checkConnection() {
+  await apiRequest("GET", "/connection-test");
+  return true;
 }
 
 // Looks an invoice up by number. The list endpoint is a filter, so this only
@@ -227,6 +305,12 @@ async function getInvoiceByNumber(invoiceNumber) {
     status: String(match.status || "").toUpperCase(), // DUE until fully paid, then PAID
     amountCents: toCents(match.amount),
     currency: String(match.currency || "").toUpperCase(),
+    // What the invoice says it's for; cardPayments.js looks for "deposit".
+    lines: (Array.isArray(match.lineItems) ? match.lineItems : []).map((l) => ({
+      sku: String((l && l.sku) || ""),
+      description: String((l && l.description) || ""),
+    })),
+    notes: String(match.notes || ""),
   };
 }
 
@@ -295,6 +379,10 @@ module.exports = {
   normalizeSubdomain,
   createDepositInvoice,
   getCardTransaction,
+  listCardTransactions,
+  getCustomerByCode,
+  checkConnection,
+  parseProcessorTime,
   getInvoiceByNumber,
   verifyWebhookSignature,
   parseWebhookEvent,
